@@ -60,9 +60,16 @@ struct MarkdownView: View {
         }
     }
 
+    /// Bold, italic and code. Links are shown as plain text, never made
+    /// clickable: notes and answers come from a model reading a transcript,
+    /// which could carry a planted link (a file, or another app's URL scheme).
     static func inline(_ s: String) -> AttributedString {
-        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+        var text = (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
             ?? AttributedString(s)
+        for run in text.runs where run.link != nil {
+            text[run.range].link = nil
+        }
+        return text
     }
 
     private static let openTasks = ["- [ ] ", "* [ ] "]

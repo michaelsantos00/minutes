@@ -288,9 +288,12 @@ final class MeetingStore {
                 log.error("Couldn't write \(output.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
-        // Only ever remove files this app wrote, by bare name.
-        for old in meeting.exportedFiles where !names.contains(old) && !old.contains("/") && old != "meeting.json" {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(old))
+        // Only ever remove files this app writes: a plain file directly in this
+        // meeting's folder, with a notes or transcript extension. meeting.json
+        // can come from elsewhere, so never trust its list beyond that.
+        for old in meeting.exportedFiles where !names.contains(old) {
+            guard let url = MeetingFiles.exportURL(named: old, in: folder) else { continue }
+            try? FileManager.default.removeItem(at: url)
         }
         exportKeys[id] = key
         if meeting.exportedFiles != names {

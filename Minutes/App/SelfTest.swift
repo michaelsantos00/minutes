@@ -339,6 +339,26 @@ enum SelfTest {
         out("files before rename: \(before)")
         out("files after rename:  \(after)")
 
+        // A meeting.json from elsewhere may list anything as exported: only the
+        // app's own kind of file directly in the meeting's folder is removed.
+        let meetingFolder = store.folder(for: id)
+        let decoy = meetingFolder.appendingPathComponent("keep-me.md")
+        try Data("mine".utf8).write(to: decoy)
+        store.mutate(id) { $0.exportedFiles += ["..", ".", "", "meeting.json", "../\(id.uuidString)", ".hidden.md", "notes.exe", "Sub:dir.md"] }
+        store.saveNow(id)
+        store.exportNow(id)
+        let survived = FileManager.default.fileExists(atPath: rootA.path)
+            && FileManager.default.fileExists(atPath: meetingFolder.appendingPathComponent("meeting.json").path)
+            && FileManager.default.fileExists(atPath: decoy.path)
+        out("hostile exportedFiles ignored: \(survived)")
+        let rendered = MarkdownView.inline("See [the doc](file:///etc/hosts) or <x-apple.systempreferences:x> and **this**")
+        let linked = rendered.runs.contains { $0.link != nil }
+        let bold = rendered.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true }
+        out("links in rendered notes: \(linked) · bold kept: \(bold)")
+        guard !linked, bold else { throw LLMError.notConfigured("Notes rendering kept a link or lost bold") }
+        guard survived else { throw LLMError.notConfigured("A hostile exportedFiles entry deleted something") }
+        try? FileManager.default.removeItem(at: decoy)
+
         let result = try await store.changeFolder(to: rootB, moveMeetings: true)
         let moved = MeetingStore.meetingFolders(in: rootB).count, left = MeetingStore.meetingFolders(in: rootA).count
         out("moved \(result.moved), failed \(result.failed.count) · now \(moved) in the new folder, \(left) in the old · store sees \(store.meetings.count) · root is new: \(store.rootURL.lastPathComponent == "B")")

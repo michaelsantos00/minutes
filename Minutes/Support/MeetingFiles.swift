@@ -81,6 +81,24 @@ enum MeetingFiles {
         return out
     }
 
+    /// Extensions the readable copies can have.
+    static let exportExtensions: Set<String> = Set(NotesFileFormat.allCases.compactMap(\.fileExtension))
+        .union(TranscriptFileFormat.allCases.compactMap(\.fileExtension))
+
+    /// The file to remove for a name recorded in `Meeting.exportedFiles`, or
+    /// nil unless it is a regular file directly inside `folder` with an
+    /// export extension (no "..", hidden files, links or folders).
+    static func exportURL(named name: String, in folder: URL) -> URL? {
+        guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/"), !name.contains(":"),
+              name != "meeting.json",
+              exportExtensions.contains((name as NSString).pathExtension.lowercased()) else { return nil }
+        let url = folder.appendingPathComponent(name, isDirectory: false)
+        guard url.standardizedFileURL.deletingLastPathComponent().path == folder.standardizedFileURL.path,
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+        return url
+    }
+
     /// "2026-11-28 Launch sync", safe for any file system.
     static func baseName(_ m: Meeting) -> String {
         let date = m.createdAt.formatted(.iso8601.year().month().day())
