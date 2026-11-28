@@ -1,0 +1,613 @@
+import Foundation
+import AVFoundation
+import SwiftUI
+import AppKit
+
+/// Command-line checks, e.g.
+///   Minutes --selftest-file speech.aiff [--engine parakeet-ultra]
+///   Minutes --selftest-stream speech.wav [--engine parakeet-ultra]
+///   Minutes --selftest-download parakeet-ultra | mlx-community/Qwen3.5-4B-4bit | speakers
+///   Minutes --selftest-speakers meeting.wav [--engine parakeet-ultra] [--resume]
+///   Minutes --selftest-relabel call.wav [--engine parakeet-ultra]
+///   Minutes --selftest-people first.wav second.wav [other.wav…] [--engine parakeet-ultra]
+///   Minutes --selftest-files meeting.json [--out dir]  (every notes/transcript format, rename cleanup, moving folders)
+///   Minutes --selftest-popular                  (top 10 on Hugging Face)
+///   Minutes --selftest-dictation-text           (cleanup rules)
+///   Minutes --selftest-dictation speech.wav [--speech apple|parakeet-ultra] [--style exact|clean|polish] [--long]
+///   Minutes --selftest-hud out.png              (the floating bar, in a few states)
+///   Minutes --selftest-brand-shots docs/images  (README product shots, from the app's views)
+///   Minutes --selftest-dictation-pipe speech.wav [--speech …]  (audio before the model is ready isn't lost)
+///   Minutes --selftest-enhance mlx speech.aiff --model mlx-community/Qwen3.5-4B-4bit
+///   Minutes --selftest-enhance apple speech.aiff [--context 900]
+///   Minutes --selftest-enhance apple meeting.json [--context 900]
+enum SelfTest {
+    static func runIfRequested() {
+        let args = CommandLine.arguments
+        let engine = SpeechEngine(setting: args.firstIndex(of: "--engine").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? "apple")
+        if let i = args.firstIndex(of: "--selftest-file"), i + 1 < args.count {
+            let path = args[i + 1]
+            run { try await fileTest(path, engine: engine) }
+        } else if let i = args.firstIndex(of: "--selftest-stream"), i + 1 < args.count {
+            let path = args[i + 1]
+            run { try await streamTest(path, engine: engine) }
+        } else if let i = args.firstIndex(of: "--selftest-files"), i + 1 < args.count {
+            let path = args[i + 1]
+            run { try await filesTest(path) }
+        } else if args.contains("--selftest-dictation-text") {
+            run { try await dictationTextTest() }
+        } else if let i = args.firstIndex(of: "--selftest-dictation"), i + 1 < args.count {
+            let path = args[i + 1]
+            run { try await dictationTest(path) }
+        } else if let i = args.firstIndex(of: "--selftest-dictation-pipe"), i + 1 < args.count {
+            let path = args[i + 1]
+            run { try await dictationPipeTest(path) }
+        } else if let i = args.firstIndex(of: "--selftest-brand-shots"), i + 1 < args.count {
+            let path = args[i + 1]
+            run {
+                #if DEBUG
+                try await MainActor.run { try BrandShots.render(to: URL(fileURLWithPath: path)) }
+                out("wrote notes.png, transcript.png and dictation.png to \(path)")
+                #endif
+            }
+        } else if let i = args.firstIndex(of: "--selftest-hud"), i + 1 < args.count {
+            let path = args[i + 1]
+            run { try await hudTest(path) }
+        } else if args.contains("--selftest-popular") {
+            run { try await popularTest() }
+        } else if let i = args.firstIndex(of: "--selftest-people"), i + 2 < args.count {
+            let paths = Array(args[(i + 1)...].prefix { !$0.hasPrefix("--") })
+            run { try await peopleTest(paths, engine: engine) }
+        } else if let i = args.firstIndex(of: "--selftest-relabel"), i + 1 < args.count {
+            let path = args[i + 1]
+            run { try await relabelTest(path, engine: engine) }
+        } else if let i = args.firstIndex(of: "--selftest-speakers"), i + 1 < args.count {
+            let path = args[i + 1]
+            run { try await speakersTest(path, engine: engine, resume: args.contains("--resume")) }
+        } else if let i = args.firstIndex(of: "--selftest-download"), i + 1 < args.count {
+            let name = args[i + 1]
+            run { try await downloadTest(name) }
+        } else if args.contains("--selftest-audio-clients") {
+            run {
+                for c in AudioProcesses.snapshot() {
+                    out("pid \(c.pid) bundle=\(c.bundleID) mic=\(c.input) speakers=\(c.output)")
+                }
+            }
+        } else if let i = args.firstIndex(of: "--selftest-enhance"), i + 2 < args.count {
+            let provider = args[i + 1], path = args[i + 2]
+            let context = args.firstIndex(of: "--context").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil }
+            let model = args.firstIndex(of: "--model").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? ""
+            run { try await enhanceTest(provider: provider, model: model, path: path, context: context) }
+        }
+    }
+
+    private static func run(_ body: @escaping @Sendable () async throws -> Void) {
+        Task.detached {
+            do {
+                try await body()
+                out("SELFTEST OK")
+                exit(0)
+            } catch {
+                out("SELFTEST ERROR: \(error.localizedDescription) | \(error)")
+                exit(1)
+            }
+        }
+    }
+
+    static func out(_ s: String) {
+        FileHandle.standardOutput.write(Data((s + "\n").utf8))
+    }
+
+    static func fileTest(_ path: String, engine: SpeechEngine) async throws {
+        out("engine: \(engine.name)")
+        let started = Date()
+        let lines = try await Transcription.transcribeFile(url: URL(fileURLWithPath: path), engine: engine, localeIdentifier: "")
+        for s in TranscriptMerge.merge(lines, maxGap: 1.5, maxChars: 400) {
+            out("[\(String(format: "%.2f", s.start))-\(String(format: "%.2f", s.end))] \(s.text)")
+        }
+        out("took \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
+    }
+
+    /// Feeds a file through the live path in small chunks, like a microphone would.
+    /// `--realtime` paces it like a real microphone, to see live previews.
+    static func streamTest(_ path: String, engine: SpeechEngine) async throws {
+        out("engine: \(engine.name)")
+        let backend: any SpeechBackend
+        switch engine {
+        case .apple:
+            let locale = await SpeechModel.locale(preferred: nil)
+            out("locale: \(locale.identifier)")
+            try await SpeechModel.ensureInstalled([SpeechModel.makeTranscriber(locale: locale)])
+            backend = try await AppleSpeechBackend(locale: locale)
+        case .parakeet(let model):
+            backend = ParakeetBackend(runtime: try await Parakeet.runtime(for: model))
+        }
+        let realtime = CommandLine.arguments.contains("--realtime")
+        let cafURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("minutes-selftest.caf")
+        let transcriber = LiveStreamTranscriber(speaker: .them, backend: backend, audioFileURL: cafURL)
+        out("analyzer format: \(transcriber.format)")
+        try await transcriber.start { _, text, start, end, isFinal in
+            if isFinal {
+                out("FINAL [\(String(format: "%.1f", start))-\(String(format: "%.1f", end))] \(text)")
+            } else if realtime {
+                out("  live: \(text)")
+            }
+        }
+        let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+        let format = file.processingFormat
+        out("input format: \(format)")
+        while file.framePosition < file.length {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800) else { break }
+            try file.read(into: buffer)
+            if buffer.frameLength == 0 { break }
+            transcriber.append(buffer)
+            if realtime { try await Task.sleep(for: .seconds(Double(buffer.frameLength) / format.sampleRate)) }
+        }
+        await transcriber.finish()
+        out("wrote \(cafURL.path)")
+    }
+
+    /// Transcribes a file as call audio ("Them"), tells the speakers apart and
+    /// prints the labeled transcript, the way a finished recording is relabeled.
+    /// `--resume` analyzes the file a second time as a resumed recording, to
+    /// check that voiceprints carry the same people over.
+    static func speakersTest(_ path: String, engine: SpeechEngine, resume: Bool) async throws {
+        let url = URL(fileURLWithPath: path)
+        var lines = try await Transcription.transcribeFile(url: url, engine: engine, localeIdentifier: "")
+        for i in lines.indices { lines[i].speaker = .them }
+        if !SpeakerSeparation.isInstalled { try await SpeakerSeparation.download() }
+        let started = Date()
+        let threshold = CommandLine.arguments.firstIndex(of: "--threshold").flatMap { $0 + 1 < CommandLine.arguments.count ? Double(CommandLine.arguments[$0 + 1]) : nil }
+        let analysis = try await SpeakerSeparation.analyze(url, threshold: threshold)
+        out("speakers found: \(analysis.speakerCount) · voiceprints: \(analysis.voiceprints.count) · took \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
+        var meeting = Meeting()
+        meeting.transcript = TranscriptMerge.merge(VoiceMatcher.assign(lines, analysis: analysis, offset: 0, voices: &meeting.voices))
+        if resume {
+            // Same audio again, as if recorded after the first part.
+            let offset = (lines.last?.end ?? 0) + 5
+            let shifted = lines.map { var l = $0; l.start += offset; l.end += offset; return l }
+            let second = VoiceMatcher.assign(shifted, analysis: analysis, offset: offset, voices: &meeting.voices)
+            meeting.transcript += TranscriptMerge.merge(second)
+            out("voices after resume: \(meeting.voices.map(\.id)) (same people should reuse the same numbers)")
+        }
+        let args = CommandLine.arguments
+        func value(_ flag: String) -> String? {
+            args.firstIndex(of: flag).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+        }
+        // --names "Sam,Dan": name voices 1, 2… as the rename popover would.
+        if let names = value("--names") {
+            for (i, name) in names.split(separator: ",").enumerated() where i < meeting.voices.count {
+                meeting.voices[i].name = String(name)
+            }
+        }
+        meeting.attendees = ["Priya Shah", "Dan Okafor"]
+        for s in meeting.transcript {
+            out("[\(String(format: "%.1f", s.start))] \(meeting.label(for: s)): \(s.text)")
+        }
+        if let png = value("--render") {
+            try await render(meeting, to: URL(fileURLWithPath: png))
+            out("rendered \(png)")
+        }
+        // --notes mlx --model …: write notes from the labeled transcript.
+        if let provider = value("--notes"), let kind = LLMClient.Provider(rawValue: provider) {
+            meeting.duration = meeting.transcript.last?.end ?? 0
+            let client = LLMClient(provider: kind, model: value("--model") ?? "")
+            var last = ""
+            try await NotesWriter.enhance(meeting, client: client, userName: "Alex", status: { _ in }, onText: { last = $0 })
+            out("----- NOTES -----\n\(last)\n-----------------")
+        }
+    }
+
+    /// Runs the real after-recording path in a throwaway store: live lines are
+    /// appended (and joined) as during a call, then relabeled by voice. Then
+    /// the same audio is "resumed" to check earlier lines stay put and the
+    /// same people keep their voices.
+    @MainActor
+    static func relabelTest(_ path: String, engine: SpeechEngine) async throws {
+        let url = URL(fileURLWithPath: path)
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("minutes-selftest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = MeetingStore(rootURL: folder)
+        let people = PeopleStore(fileURL: folder.appendingPathComponent("People.json"))
+        let notes = NotesEngine()
+        let id = store.create(title: "Relabel test").id
+        let raw = try await Transcription.transcribeFile(url: url, engine: engine, localeIdentifier: "")
+        let words = raw.map(\.text).joined(separator: " ").split(separator: " ").count
+
+        func record(offset: TimeInterval) async {
+            var lines: [TranscriptSegment] = []
+            for (i, line) in raw.enumerated() {
+                var segment = TranscriptSegment(speaker: .them, start: line.start + offset, end: line.end + offset, text: line.text)
+                if i % 4 == 3 {
+                    // A "Me" line in between, as when you chime in.
+                    segment = TranscriptSegment(speaker: .me, start: line.end + offset + 0.1, end: line.end + offset + 0.6, text: "(me \(i))")
+                    lines.append(TranscriptSegment(speaker: .them, start: line.start + offset, end: line.end + offset, text: line.text))
+                    store.appendSegment(lines[lines.count - 1], to: id, notBefore: offset)
+                }
+                lines.append(segment)
+                store.appendSegment(segment, to: id, notBefore: offset)
+            }
+            store.mutate(id) { $0.duration = offset + (raw.last?.end ?? 0) + 2 }
+            await notes.separateSpeakers(after: FinishedRecording(meetingID: id, offset: offset, lines: lines,
+                                                                  remoteAudio: url, remoteAudioIsTemporary: false), store: store, people: people)
+        }
+
+        await record(offset: 0)
+        guard let first = store[id] else { throw LLMError.notConfigured("Meeting vanished") }
+        let firstLines = first.transcript
+        out("after one recording: \(first.transcript.count) lines · voices \(first.voices.map(\.id))")
+        for s in first.transcript.prefix(8) { out("  [\(String(format: "%.1f", s.start))] \(first.label(for: s)): \(s.text.prefix(70))") }
+
+        await record(offset: first.duration)
+        guard let second = store[id] else { throw LLMError.notConfigured("Meeting vanished") }
+        let themWords = second.transcript.filter { $0.speaker == .them }.map(\.text).joined(separator: " ").split(separator: " ").count
+        out("after resuming: \(second.transcript.count) lines · voices \(second.voices.map(\.id))")
+        out("first recording unchanged: \(Array(second.transcript.prefix(firstLines.count)) == firstLines)")
+        out("words: \(words * 2) transcribed, \(themWords) in the transcript (should match)")
+        out("sorted by time: \(second.transcript.map(\.start) == second.transcript.map(\.start).sorted())")
+    }
+
+    /// Names everyone in the first call ("Person 1"…, remembered), then checks
+    /// who is recognized in the other calls and how alike the voices are.
+    /// Then renames a person everywhere and forgets them. Throwaway stores.
+    @MainActor
+    static func peopleTest(_ paths: [String], engine: SpeechEngine) async throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("minutes-selftest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = MeetingStore(rootURL: folder)
+        let people = PeopleStore(fileURL: folder.appendingPathComponent("People.json"))
+        let notes = NotesEngine()
+        var ids: [UUID] = []
+        for (n, path) in paths.enumerated() {
+            let url = URL(fileURLWithPath: path)
+            let id = store.create(title: url.lastPathComponent).id
+            ids.append(id)
+            let lines = try await Transcription.transcribeFile(url: url, engine: engine, localeIdentifier: "")
+                .map { TranscriptSegment(speaker: .them, start: $0.start, end: $0.end, text: $0.text) }
+            for line in lines { store.appendSegment(line, to: id) }
+            await notes.separateSpeakers(after: FinishedRecording(meetingID: id, offset: 0, lines: lines, remoteAudio: url,
+                                                                  remoteAudioIsTemporary: false), store: store, people: people)
+            guard let meeting = store[id] else { continue }
+            out("call \(n + 1) (\(url.lastPathComponent)): " + meeting.voicesInTranscript.map {
+                "voice \($0.id) → \($0.name.isEmpty ? "unknown" : $0.name)"
+            }.joined(separator: ", "))
+            for voice in meeting.voicesInTranscript where !people.people.isEmpty {
+                let scores = people.ranked(for: voice.embedding).map { "\($0.person.name) \(String(format: "%.2f", $0.similarity))" }
+                out("    voice \(voice.id) sounds like: \(scores.joined(separator: ", "))")
+            }
+            if n == 0 {
+                for voice in meeting.voicesInTranscript {
+                    SpeakerNames.nameVoice(voice.id, in: id, to: "Person \(voice.id)", remember: true, store: store, people: people)
+                }
+                out("    named and remembered: \(people.people.map(\.name).sorted())")
+            }
+        }
+        guard let first = people.people.first(where: { $0.name == "Person 1" }) else { return }
+        SpeakerNames.renamePerson(first.id, to: "Sarah", store: store, people: people)
+        let renamed = ids.compactMap { store[$0] }.map { m in m.voices.filter { $0.personID == first.id }.map(\.name) }
+        out("after renaming Person 1 to Sarah, her voices per call: \(renamed)")
+        SpeakerNames.forgetPerson(first.id, store: store, people: people)
+        let kept = ids.compactMap { store[$0] }.flatMap { $0.voices }.filter { $0.name == "Sarah" }
+        out("after forgetting Sarah: \(kept.count) voices keep the name, \(kept.filter { $0.personID != nil }.count) still linked, \(people.people.count) people left")
+    }
+
+    /// Writes a saved meeting in every format, checks a rename replaces the
+    /// files, then moves the meetings to another folder. Throwaway folders.
+    @MainActor
+    static func filesTest(_ path: String) async throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var meeting = try decoder.decode(Meeting.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        meeting.exportedFiles = []
+        let keep = CommandLine.arguments.firstIndex(of: "--out").flatMap { $0 + 1 < CommandLine.arguments.count ? CommandLine.arguments[$0 + 1] : nil }
+        let folder = keep.map { URL(fileURLWithPath: $0) }
+            ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("minutes-files-\(UUID().uuidString)")
+        defer { if keep == nil { try? FileManager.default.removeItem(at: folder) } }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        for format in NotesFileFormat.allCases where format != .none {
+            let started = Date()
+            for output in MeetingFiles.outputs(for: meeting, notes: format, transcript: .none) {
+                try output.data.write(to: folder.appendingPathComponent(output.name))
+                let head = String(output.data.prefix(12).map { (32..<127).contains($0) ? Character(UnicodeScalar($0)) : "." })
+                out("notes \(format.rawValue): \(output.name) · \(output.data.count) bytes · starts \"\(head)\" · \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+            }
+        }
+        for format in TranscriptFileFormat.allCases where format != .none {
+            for output in MeetingFiles.outputs(for: meeting, notes: .none, transcript: format) {
+                let lines = String(decoding: output.data, as: UTF8.self).components(separatedBy: "\n")
+                out("transcript \(format.rawValue): \(output.name) · \(output.data.count) bytes · \(lines.prefix(4).joined(separator: " ⏎ ").prefix(110))")
+            }
+        }
+
+        // Through the store: a rename replaces the files; moving takes them along.
+        let rootA = folder.appendingPathComponent("A"), rootB = folder.appendingPathComponent("B")
+        try FileManager.default.createDirectory(at: rootA, withIntermediateDirectories: true)
+        let store = MeetingStore(rootURL: rootA)
+        let id = store.create(title: meeting.title).id
+        store.mutate(id) { m in
+            m.enhancedNotes = meeting.enhancedNotes ?? "## Summary\n\nA test."
+            m.transcript = meeting.transcript
+            m.voices = meeting.voices
+        }
+        store.saveNow(id)
+        store.exportNow(id)
+        let before = (try? FileManager.default.contentsOfDirectory(atPath: store.folder(for: id).path).sorted()) ?? []
+        store.mutate(id) { $0.title = "Renamed meeting" }
+        store.saveNow(id)
+        store.exportNow(id)
+        let after = (try? FileManager.default.contentsOfDirectory(atPath: store.folder(for: id).path).sorted()) ?? []
+        out("files before rename: \(before)")
+        out("files after rename:  \(after)")
+
+        let result = try await store.changeFolder(to: rootB, moveMeetings: true)
+        let moved = MeetingStore.meetingFolders(in: rootB).count, left = MeetingStore.meetingFolders(in: rootA).count
+        out("moved \(result.moved), failed \(result.failed.count) · now \(moved) in the new folder, \(left) in the old · store sees \(store.meetings.count) · root is new: \(store.rootURL.lastPathComponent == "B")")
+        out("setting untouched: \(UserDefaults.standard.string(forKey: AppSettings.Key.meetingsFolder) ?? "")")
+    }
+
+    static func dictationTextTest() async throws {
+        let cases: [(String, String)] = [
+            ("So um I think we should uh move it to Thursday.", "So I think we should move it to Thursday."),
+            ("Send the the notes to Priya.", "Send the notes to Priya."),
+            ("I said that that was fine.", "I said that that was fine."),
+            ("First point new line second point.", "First point\nSecond point."),
+            ("Dear Dan, new paragraph thanks for the update.", "Dear Dan,\n\nThanks for the update."),
+            ("Move it to Thursday. Actually Friday. Scratch that. Keep Thursday.", "Move it to Thursday. Keep Thursday."),
+            ("Um, okay. Hmm, let's ship it", "Okay. Let's ship it"),
+            ("The budget is 12,000 , right ?", "The budget is 12,000, right?"),
+            ("Move it to Thursday, new line. Please send them, new paragraph, thanks.", "Move it to Thursday.\nPlease send them.\n\nThanks."),
+            ("Hi team, new line we shipped. Best, new line Alex", "Hi team,\nWe shipped. Best,\nAlex"),
+        ]
+        var failures = 0
+        for (input, expected) in cases {
+            let got = DictationText.clean(input)
+            let ok = got == expected
+            if !ok { failures += 1 }
+            out("\(ok ? "ok  " : "FAIL") \(input.debugDescription) → \(got.debugDescription)\(ok ? "" : "  (expected \(expected.debugDescription))")")
+        }
+        await MainActor.run {
+            out("paste key for v: \(TextInserter.keyCode(for: "v").map(String.init) ?? "none") · accessibility: \(TextInserter.isTrusted) · secure input: \(TextInserter.secureInputActive)")
+            // Only checks that the shortcut watcher can start; nothing is listened to.
+            let monitor = HotkeyMonitor()
+            let started = monitor.start()
+            monitor.stop()
+            out("shortcut watcher starts: \(started)")
+        }
+        if failures > 0 { throw LLMError.notConfigured("\(failures) cleanup case(s) failed") }
+    }
+
+    /// Runs a recording through the dictation recognizer as if it were the
+    /// microphone, then applies the text style.
+    static func dictationTest(_ path: String) async throws {
+        let args = CommandLine.arguments
+        func value(_ flag: String) -> String? { args.firstIndex(of: flag).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
+        let speech = SpeechEngine(setting: value("--speech") ?? "apple")
+        let style = DictationStyle(rawValue: value("--style") ?? "clean") ?? .clean
+        let started = Date()
+        let recognizer: any DictationRecognizer
+        switch speech {
+        case .apple:
+            let locale = await AppleDictationRecognizer.locale(preferred: "")
+            recognizer = try await AppleDictationRecognizer(locale: locale, long: args.contains("--long"), vocabulary: ["Priya", "Okafor"])
+        case .parakeet(let model):
+            recognizer = ParakeetDictationRecognizer(runtime: try await Parakeet.runtime(for: model))
+        }
+        out("speech: \(speech.name) · ready in \(String(format: "%.2f", Date().timeIntervalSince(started))) s")
+        let partials = PartialLog()
+        try await recognizer.start { partials.add($0) }
+        // --prewarm: start loading the polishing model at "key down", as the app does.
+        if args.contains("--prewarm") {
+            try await MainActor.run { try LLMClient(settings: .current) }.prewarm()
+        }
+        let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+        let resampler = MonoResampler(outputFormat: recognizer.format)
+        while file.framePosition < file.length {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4800) else { break }
+            try file.read(into: buffer)
+            if buffer.frameLength == 0 { break }
+            if let converted = resampler.convert(buffer) { recognizer.feed(converted) }
+            if args.contains("--realtime") {
+                try await Task.sleep(for: .seconds(Double(buffer.frameLength) / file.processingFormat.sampleRate))
+            }
+        }
+        let stopped = Date()
+        let raw = await recognizer.finish()
+        out("live updates: \(partials.count) · last: \(partials.last.prefix(80))")
+        out("heard (\(String(format: "%.2f", Date().timeIntervalSince(stopped))) s after stopping): \(raw)")
+        var text = raw
+        switch style {
+        case .exact: break
+        case .clean: text = DictationText.clean(raw)
+        case .polish:
+            // --twice: polish again in the same process, to see the warm time.
+            for round in 1...(args.contains("--twice") ? 2 : 1) {
+                let polishStarted = Date()
+                do {
+                    let client = try await MainActor.run { try LLMClient(settings: .current) }
+                    text = try await DictationText.polish(raw, appName: "Mail", client: client, timeout: .seconds(60))
+                    out("polish \(round) (\(client.provider.rawValue) \(client.model)): \(String(format: "%.2f", Date().timeIntervalSince(polishStarted))) s")
+                } catch {
+                    out("polish \(round) failed after \(String(format: "%.2f", Date().timeIntervalSince(polishStarted))) s (\(error.localizedDescription)); cleaned up instead")
+                    text = DictationText.clean(raw)
+                }
+            }
+        }
+        out("\(style.rawValue): \(text.debugDescription)")
+    }
+
+    /// The first half of a clip goes in before the speech model is connected
+    /// (as when you start talking while it loads); all of it should be heard.
+    static func dictationPipeTest(_ path: String) async throws {
+        let args = CommandLine.arguments
+        let speech = SpeechEngine(setting: args.firstIndex(of: "--speech").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? "apple")
+        let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+        var buffers: [AVAudioPCMBuffer] = []
+        while file.framePosition < file.length {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1024) else { break }
+            try file.read(into: buffer)
+            if buffer.frameLength == 0 { break }
+            buffers.append(buffer)
+        }
+        let levels = PartialLog()
+        let pipe = DictationPipe { levels.add(String($0)) }
+        let half = buffers.count / 2
+        for buffer in buffers[..<half] { pipe.push(buffer) }
+        let recognizer: any DictationRecognizer
+        switch speech {
+        case .apple:
+            recognizer = try await AppleDictationRecognizer(locale: await AppleDictationRecognizer.locale(preferred: ""), long: false, vocabulary: [])
+        case .parakeet(let model):
+            recognizer = ParakeetDictationRecognizer(runtime: try await Parakeet.runtime(for: model))
+        }
+        try await recognizer.start { _ in }
+        pipe.connect(recognizer)
+        for buffer in buffers[half...] { pipe.push(buffer) }
+        let heard = await recognizer.finish()
+        out("\(speech.name): \(half) of \(buffers.count) buffers arrived before the model was ready")
+        out("heard: \(heard.debugDescription)")
+    }
+
+    private final class PartialLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [String] = []
+        func add(_ text: String) { lock.withLock { values.append(text) } }
+        var count: Int { lock.withLock { values.count } }
+        var last: String { lock.withLock { values.last ?? "" } }
+    }
+
+    @MainActor
+    static func hudTest(_ path: String) async throws {
+        #if DEBUG
+        let controller = DictationController()
+        let states: [(DictationController.Phase, String, Float)] = [
+            (.listening, "", 0.002),
+            (.listening, "So I think we should move the launch to Thursday and send the notes to Priya", 0.03),
+            (.polishing, "", 0),
+            (.done("Inserted into Mail"), "", 0),
+            (.failed("Copied — allow Minutes in Accessibility to paste it for you."), "", 0),
+        ]
+        var images: [NSImage] = []
+        for (phase, text, level) in states {
+            controller.preview(phase, text: text, level: level)
+            let renderer = ImageRenderer(content: DictationHUDView(dictation: controller)
+                .background(Color(nsColor: .windowBackgroundColor)))
+            renderer.scale = 2
+            if let image = renderer.nsImage { images.append(image) }
+        }
+        // Stack them into one picture.
+        let width = images.map(\.size.width).max() ?? 0
+        let height = images.reduce(0) { $0 + $1.size.height }
+        let sheet = NSImage(size: NSSize(width: width, height: height))
+        sheet.lockFocus()
+        var y = height
+        for image in images {
+            y -= image.size.height
+            image.draw(at: NSPoint(x: 0, y: y), from: .zero, operation: .sourceOver, fraction: 1)
+        }
+        sheet.unlockFocus()
+        guard let tiff = sheet.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else {
+            throw LLMError.notConfigured("Couldn't render")
+        }
+        try png.write(to: URL(fileURLWithPath: path))
+        out("rendered \(images.count) states to \(path)")
+        #endif
+    }
+
+    static func popularTest() async throws {
+        let started = Date()
+        let mlx = try await HubCatalog.popularMLX()
+        out("MLX top \(mlx.count) for \(Fmt.bytes(Int64(ProcessInfo.processInfo.physicalMemory))) of memory (\(String(format: "%.1f", Date().timeIntervalSince(started))) s):")
+        for m in mlx { out("  \(m.id) · \(HubCatalog.count(m.downloads)) · \(Fmt.bytes(m.bytes)) · \(m.modelType)") }
+        let counts = await HubCatalog.downloads(of: ParakeetModel.allCases.map(\.repo))
+        out("speech models by downloads:")
+        for model in ParakeetModel.allCases.sorted(by: { (counts[$0.repo] ?? -1) > (counts[$1.repo] ?? -1) }) {
+            out("  \(model.name) · \(counts[model.repo].map { HubCatalog.count($0) } ?? "?")")
+        }
+    }
+
+    /// Draws the start of a transcript the way the Transcript tab shows it.
+    @MainActor
+    private static func render(_ meeting: Meeting, to url: URL) throws {
+        guard let app = AppModel.shared else { throw LLMError.notConfigured("No app model to render with") }
+        let view = VStack(alignment: .leading, spacing: 12) {
+            PeopleStrip(meeting: meeting)
+            ForEach(meeting.transcript.prefix(7)) { segment in
+                SegmentBubble(speaker: segment.speaker, label: meeting.label(for: segment),
+                              voice: segment.voice.map { VoiceTag(meeting: meeting, id: $0) },
+                              time: segment.start, text: segment.text, isVolatile: false)
+            }
+        }
+        .padding(16)
+        .frame(width: 520)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .environment(app)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        guard let image = renderer.nsImage, let tiff = image.tiffRepresentation,
+              let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else {
+            throw LLMError.notConfigured("Couldn't render")
+        }
+        try png.write(to: url)
+    }
+
+    /// Downloads a Parakeet model (by its setting name) or an MLX model (by Hugging Face id).
+    static func downloadTest(_ name: String) async throws {
+        let started = Date()
+        if name == "speakers" {
+            try await SpeakerSeparation.download { out("progress \(Int($0 * 100))%") }
+            out("installed: \(SpeakerSeparation.isInstalled) · \(Fmt.bytes(SpeakerSeparation.diskSize))")
+        } else if let model = ParakeetModel(rawValue: name) {
+            try await Parakeet.download(model) { out("progress \(Int($0 * 100))%") }
+            out("installed: \(Parakeet.isInstalled(model)) · \(Fmt.bytes(Parakeet.diskSize(model))) at \(Parakeet.directory(for: model).path)")
+        } else {
+            try await LocalLLM.download(name) { fraction in
+                ProgressPrinter.shared.report(fraction)
+            }
+            out("installed: \(LocalLLM.isInstalled(name)) · \(LocalLLM.installed().map { "\($0.id) \(Fmt.bytes($0.bytes))" })")
+        }
+        out("took \(String(format: "%.0f", Date().timeIntervalSince(started))) s")
+    }
+
+    /// Transcribes a file (or reads a saved meeting.json), then writes notes with the given provider.
+    static func enhanceTest(provider: String, model: String, path: String, context: Int?) async throws {
+        guard let kind = LLMClient.Provider(rawValue: provider) else { throw LLMError.notConfigured("Unknown provider \(provider)") }
+        var meeting = Meeting()
+        if path.hasSuffix(".json") {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            meeting = try decoder.decode(Meeting.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+            out("decoded: template=\(meeting.template.rawValue) speakers=\(Set(meeting.transcript.map(\.speaker.rawValue)).sorted())")
+        } else {
+            var segments = TranscriptMerge.merge(try await Transcription.transcribeFile(url: URL(fileURLWithPath: path), engine: .apple, localeIdentifier: ""), maxGap: 1.5, maxChars: 400)
+            for i in segments.indices { segments[i].speaker = i % 2 == 0 ? .them : .me }
+            meeting.notes = "webinar plan\nlaunch date?"
+            meeting.duration = segments.last?.end ?? 0
+            meeting.transcript = segments
+        }
+        out("transcript lines: \(meeting.transcript.count)")
+
+        var client = LLMClient(provider: kind, model: model, baseURL: kind == .ollama ? AppSettings.defaultOllamaURL : "")
+        if kind == .mlx, !LocalLLM.isInstalled(model) { throw LLMError.notConfigured("\(model) isn't downloaded. Run --selftest-download \(model) first.") }
+        client.contextOverride = context
+        out("context tokens: \(await client.contextTokens())")
+        var last = ""
+        try await NotesWriter.enhance(meeting, client: client, userName: "Alex",
+                                      status: { s in if let s { out("STATUS: \(s)") } },
+                                      onText: { text in last = text })
+        out("----- NOTES -----\n\(last)\n-----------------")
+    }
+}
+
+/// Prints download progress in 10% steps.
+@MainActor
+private final class ProgressPrinter {
+    static let shared = ProgressPrinter()
+    private var last = -1
+
+    func report(_ fraction: Double) {
+        let step = Int(fraction * 10)
+        guard step != last else { return }
+        last = step
+        SelfTest.out("progress \(step * 10)%")
+    }
+}

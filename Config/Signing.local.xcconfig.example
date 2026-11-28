@@ -1,0 +1,3 @@
+// Copy to Signing.local.xcconfig (git-ignored) to sign with your own identity.
+CODE_SIGN_IDENTITY = Developer ID Application
+DEVELOPMENT_TEAM = YOUR_TEAM_ID

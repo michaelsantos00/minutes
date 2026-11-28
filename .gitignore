@@ -1,0 +1,9 @@
+build/
+tmp/
+*.log
+.DS_Store
+xcuserdata/
+*.xcuserstate
+
+# Local signing identity (see Config/Signing.xcconfig)
+Config/Signing.local.xcconfig

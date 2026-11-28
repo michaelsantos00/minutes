@@ -1,0 +1,16 @@
+// Code signing for Minutes.
+//
+// By default builds are signed ad hoc ("Sign to Run Locally"), so anyone can
+// build without an Apple Developer account. macOS ties permissions such as the
+// microphone and system audio to the signature, so an ad-hoc build asks again
+// after each rebuild.
+//
+// To sign with your own certificate (and keep permissions across builds),
+// copy Signing.local.xcconfig.example to Signing.local.xcconfig and fill it
+// in. That file is git-ignored.
+
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+DEVELOPMENT_TEAM =
+
+#include? "Signing.local.xcconfig"

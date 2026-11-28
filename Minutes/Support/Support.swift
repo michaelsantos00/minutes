@@ -1,0 +1,242 @@
+import Foundation
+import Security
+import AppKit
+
+extension String {
+    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
+extension FileManager {
+    /// Bytes a folder takes on disk (0 if it doesn't exist).
+    func allocatedSize(of directory: URL) -> Int64 {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey]
+        guard let walker = enumerator(at: directory, includingPropertiesForKeys: keys) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in walker {
+            guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
+            total += Int64(values.totalFileAllocatedSize ?? 0)
+        }
+        return total
+    }
+}
+
+enum Fmt {
+    static func duration(_ t: TimeInterval) -> String {
+        let s = Int(t.rounded())
+        let h = s / 3600, m = (s % 3600) / 60, sec = s % 60
+        if h > 0 { return "\(h)h \(m)m" }
+        if m > 0 { return "\(m) min" }
+        return "\(sec)s"
+    }
+
+    static func clock(_ t: TimeInterval) -> String {
+        let s = max(0, Int(t))
+        let h = s / 3600, m = (s % 3600) / 60, sec = s % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%02d:%02d", m, sec)
+    }
+
+    static func bytes(_ n: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+    }
+}
+
+// MARK: - Settings
+
+struct AppSettings {
+    enum Key {
+        static let userName = "userName"
+        static let locale = "transcriptionLocale"
+        /// "apple" or a `ParakeetModel` raw value.
+        static let speechEngine = "speechEngine"
+        static let separateSpeakers = "separateSpeakers"
+        static let recognizePeople = "recognizePeople"
+        /// Path of a folder the user chose for meetings; empty = the default.
+        static let meetingsFolder = "meetingsFolder"
+        static let notesFormat = "notesFileFormat"
+        static let transcriptFormat = "transcriptFileFormat"
+        static let echo = "echoCancellation"
+        static let keepAudio = "keepAudio"
+        static let autoEnhance = "autoEnhance"
+        static let useCalendar = "useCalendar"
+        static let provider = "llmProvider"
+        static let anthropicModel = "anthropicModel"
+        static let ollamaBaseURL = "ollamaBaseURL"
+        static let ollamaModel = "ollamaModel"
+        static let mlxModel = "mlxModel"
+        static let openAIBaseURL = "openAIBaseURL"
+        static let openAIModel = "openAIModel"
+        static let localContext = "localContextTokens"
+        /// Keep the downloaded (MLX) model in memory all the time.
+        static let keepModelLoaded = "keepModelLoaded"
+        static let callDetection = "callDetection"
+        static let autoStop = "autoStopWhenCallEnds"
+        static let hiddenCalendars = "hiddenCalendarIDs"
+        static let onlyMeetingEvents = "onlyMeetingEvents"
+    }
+
+    static let defaultAnthropicModel = "claude-sonnet-5-5"
+    static let defaultProvider = LLMClient.Provider.apple.rawValue
+    static let defaultOllamaURL = "http://localhost:11434"
+    static let defaultOpenAIURL = "http://localhost:1234/v1"
+    static let defaultLocalContext = 16384
+
+    static func registerDefaults() {
+        UserDefaults.standard.register(defaults: [
+            Key.userName: NSFullUserName(),
+            Key.locale: "",
+            Key.speechEngine: "apple",
+            Key.separateSpeakers: true,
+            Key.recognizePeople: true,
+            Key.meetingsFolder: "",
+            Key.notesFormat: NotesFileFormat.markdown.rawValue,
+            Key.transcriptFormat: TranscriptFileFormat.markdown.rawValue,
+            Key.echo: true,
+            Key.keepAudio: true,
+            Key.autoEnhance: true,
+            Key.useCalendar: true,
+            Key.provider: defaultProvider,
+            Key.anthropicModel: defaultAnthropicModel,
+            Key.ollamaBaseURL: defaultOllamaURL,
+            Key.ollamaModel: "",
+            Key.mlxModel: "",
+            Key.openAIBaseURL: defaultOpenAIURL,
+            Key.openAIModel: "",
+            Key.localContext: defaultLocalContext,
+            Key.keepModelLoaded: false,
+            Key.callDetection: "notify",
+            Key.autoStop: true,
+            Key.onlyMeetingEvents: false,
+        ])
+    }
+
+    static var current: AppSettings { AppSettings() }
+
+    private var d: UserDefaults { .standard }
+
+    var userName: String {
+        let name = d.string(forKey: Key.userName)?.trimmed ?? ""
+        return name.isEmpty ? "Me" : name
+    }
+    var localeIdentifier: String { d.string(forKey: Key.locale) ?? "" }
+    var speechEngine: String { d.string(forKey: Key.speechEngine) ?? "apple" }
+    /// Label each person on a call by voice once the recording ends.
+    var separateSpeakers: Bool { d.bool(forKey: Key.separateSpeakers) }
+    /// Label people you've named when they speak in a new call.
+    var recognizePeople: Bool { d.bool(forKey: Key.recognizePeople) }
+    var notesFormat: NotesFileFormat { NotesFileFormat(rawValue: d.string(forKey: Key.notesFormat) ?? "") ?? .markdown }
+    var transcriptFormat: TranscriptFileFormat { TranscriptFileFormat(rawValue: d.string(forKey: Key.transcriptFormat) ?? "") ?? .markdown }
+    var echoCancellation: Bool { d.bool(forKey: Key.echo) }
+    var keepAudio: Bool { d.bool(forKey: Key.keepAudio) }
+    var autoEnhance: Bool { d.bool(forKey: Key.autoEnhance) }
+    var useCalendar: Bool { d.bool(forKey: Key.useCalendar) }
+    var onlyMeetingEvents: Bool { d.bool(forKey: Key.onlyMeetingEvents) }
+    /// "notify", "auto" or "off"
+    var callDetection: String { d.string(forKey: Key.callDetection) ?? "notify" }
+    var autoStop: Bool { d.bool(forKey: Key.autoStop) }
+    var provider: String { d.string(forKey: Key.provider) ?? Self.defaultProvider }
+    var providerKind: LLMClient.Provider { LLMClient.Provider(rawValue: provider) ?? .apple }
+    var anthropicModel: String {
+        let m = d.string(forKey: Key.anthropicModel)?.trimmed ?? ""
+        return m.isEmpty ? Self.defaultAnthropicModel : m
+    }
+    var ollamaBaseURL: String {
+        let u = d.string(forKey: Key.ollamaBaseURL)?.trimmed ?? ""
+        return u.isEmpty ? Self.defaultOllamaURL : u
+    }
+    var ollamaModel: String { d.string(forKey: Key.ollamaModel)?.trimmed ?? "" }
+    /// Hugging Face id of the downloaded MLX model, e.g. mlx-community/Qwen3.5-4B-4bit.
+    var mlxModel: String { d.string(forKey: Key.mlxModel)?.trimmed ?? "" }
+    var openAIBaseURL: String { d.string(forKey: Key.openAIBaseURL)?.trimmed ?? "" }
+    var openAIModel: String { d.string(forKey: Key.openAIModel)?.trimmed ?? "" }
+    var keepModelLoaded: Bool { d.bool(forKey: Key.keepModelLoaded) }
+    var localContext: Int {
+        let n = d.integer(forKey: Key.localContext)
+        return n >= 2048 ? n : Self.defaultLocalContext
+    }
+    var anthropicKey: String { Keychain.get(Keychain.anthropic) ?? "" }
+    var openAIKey: String { Keychain.get(Keychain.openAI) ?? "" }
+
+    var llmConfigured: Bool {
+        switch providerKind {
+        case .apple: return AppleModels.onDevice.isAvailable
+        case .applePCC: return AppleModels.privateCloud.isAvailable
+        case .anthropic: return !anthropicKey.isEmpty
+        case .mlx: return LocalLLM.isInstalled(mlxModel)
+        case .ollama: return !ollamaModel.isEmpty
+        case .openai: return !openAIBaseURL.isEmpty && !openAIModel.isEmpty
+        }
+    }
+
+    var llmNotConfiguredReason: String {
+        switch providerKind {
+        case .apple: return AppleModels.onDeviceStatus().message
+        case .applePCC: return AppleModels.privateCloudStatus().message
+        case .anthropic: return "Add your Anthropic API key in Settings › AI to write notes with Claude."
+        case .mlx: return "Download or choose a model in Settings › Models."
+        case .ollama: return "Download or choose an Ollama model in Settings › Models."
+        case .openai: return "Set a server URL and model name in Settings › AI."
+        }
+    }
+}
+
+// MARK: - Keychain
+
+enum Keychain {
+    static let service = "com.devenio.Minutes"
+    static let anthropic = "anthropic-api-key"
+    static let openAI = "openai-compatible-api-key"
+
+    static func get(_ account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func set(_ value: String, for account: String) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(base as CFDictionary)
+        let trimmed = value.trimmed
+        guard !trimmed.isEmpty else { return }
+        var add = base
+        add[kSecValueData as String] = Data(trimmed.utf8)
+        SecItemAdd(add as CFDictionary, nil)
+    }
+}
+
+// MARK: - Markdown export
+
+enum MarkdownExport {
+    static func render(_ m: Meeting) -> String {
+        var out = "# \(m.displayTitle)\n\n"
+        var meta = ["**Date:** \(m.createdAt.formatted(date: .long, time: .shortened))"]
+        if m.duration > 0 { meta.append("**Duration:** \(Fmt.duration(m.duration))") }
+        if !m.attendees.isEmpty { meta.append("**Attendees:** \(m.attendees.joined(separator: ", "))") }
+        out += meta.joined(separator: "  \n") + "\n\n"
+        if let notes = m.enhancedNotes, !notes.trimmed.isEmpty {
+            out += notes.trimmed + "\n\n"
+        }
+        if !m.notes.trimmed.isEmpty {
+            out += "## My Notes\n\n" + m.notes.trimmed + "\n\n"
+        }
+        if !m.transcript.isEmpty {
+            out += "## Transcript\n\n"
+            out += m.transcript
+                .map { "**\(m.label(for: $0))** [\(Fmt.clock($0.start))]: \($0.text)" }
+                .joined(separator: "\n\n")
+            out += "\n"
+        }
+        return out
+    }
+}

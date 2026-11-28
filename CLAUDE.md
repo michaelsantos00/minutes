@@ -1,0 +1,169 @@
+# Minutes
+
+A native macOS meeting notetaker. It records your mic ("Me") and the Mac's audio output ("Them") without joining the call, transcribes both live on-device, keeps a notepad beside the live transcript, and writes structured notes when the meeting ends.
+
+## Stack
+
+- SwiftUI app, **macOS 27+**, Apple silicon. Swift 6.4 toolchain in **Swift 5 language mode** (`SWIFT_VERSION: 5.0`) to keep audio-callback concurrency warnings from becoming errors.
+- **XcodeGen**: `project.yml` is the source of truth. `Minutes.xcodeproj` is generated — never hand-edit it. Run `xcodegen generate` after adding, removing or moving files.
+- Frameworks: AVFoundation, CoreAudio (process taps), Speech (`SpeechAnalyzer`/`SpeechTranscriber`), FoundationModels, EventKit, UserNotifications.
+- Swift packages (declared in `project.yml`, resolved into DerivedData), only for open models:
+  - `mlx-swift-lm` (MLXLLM, MLXLMCommon, MLXFoundationModels) + `swift-huggingface` + `swift-transformers`: open note-writing models via MLX. Imports stay in `AI/LocalLLM.swift`, since MLXLMCommon's `LanguageModel`/`Tokenizer` clash with FoundationModels. The Hugging Face macros (`MLXHuggingFace`) are deliberately not used, so command-line builds need no macro trust; `LocalLLM.swift` has the hand-written tokenizer bridge instead.
+  - `FluidAudio`: Parakeet speech models and the speaker model (pyannote) on Core ML. Imports stay in `Transcription/Parakeet.swift` and `Transcription/SpeakerSeparation.swift` (FluidAudio has its own `Speaker` type).
+- Signing: `Config/Signing.xcconfig` signs ad hoc by default; a git-ignored `Config/Signing.local.xcconfig` (see the `.example`) sets your own identity, e.g. `Developer ID Application`. Hardened runtime off, not sandboxed. Stable signing matters — TCC permissions (mic, system audio, Accessibility) are tied to the signature, so ad-hoc builds ask again after rebuilding.
+
+## Commands
+
+```sh
+./scripts/build.sh            # Debug build (DerivedData stays OUT of this synced folder)
+./scripts/build.sh Release    # Release build
+./scripts/install.sh          # Release build → ~/Applications/Minutes.app, then launch
+```
+
+Builds use `~/Library/Developer/Xcode/DerivedData/Minutes-local` — keep build products out of the source folder (it may live in a synced folder).
+
+### Self-tests (headless, run the built binary)
+
+```sh
+BIN=~/Library/Developer/Xcode/DerivedData/Minutes-local/Build/Products/Debug/Minutes.app/Contents/MacOS/Minutes
+say -o /tmp/s.aiff "Sarah will send the draft by Friday."
+$BIN --selftest-file /tmp/s.aiff                        # file transcription (Apple speech)
+afconvert -f WAVE -d LEF32@48000 -c 2 /tmp/s.aiff /tmp/s.wav
+$BIN --selftest-stream /tmp/s.wav                       # live path: resample + streaming analyzer
+$BIN --selftest-download parakeet-ultra                 # download a Parakeet model (or parakeet-v2, parakeet-ja)
+$BIN --selftest-file /tmp/s.aiff --engine parakeet-ultra
+$BIN --selftest-stream /tmp/s.wav --engine parakeet-ultra --realtime   # --realtime paces like a mic and prints live previews
+$BIN --selftest-download mlx-community/Qwen3.5-4B-4bit  # download an MLX note model
+$BIN --selftest-download speakers                       # download the speaker model
+$BIN --selftest-speakers call.wav --engine parakeet-ultra [--resume] [--names "Sam,Dan"] [--render out.png] [--notes mlx --model …]
+                                                        # label a recording by voice; --render draws the transcript view to a PNG
+$BIN --selftest-relabel call.wav --engine parakeet-ultra  # the after-recording relabel path in a throwaway store, incl. a resumed recording
+$BIN --selftest-people a.wav b.wav [c.wav…] --engine parakeet-ultra  # name everyone in a, check recognition in the rest, rename + forget (throwaway stores)
+$BIN --selftest-enhance mlx /tmp/s.aiff --model mlx-community/Qwen3.5-4B-4bit
+$BIN --selftest-files meeting.json [--out dir]           # every notes/transcript file format, rename cleanup, moving the meetings folder (throwaway folders)
+$BIN --selftest-popular                                 # the live "Top 10 on Hugging Face" lists
+$BIN --selftest-dictation-text                          # dictation cleanup rules + paste key, Accessibility, shortcut watcher
+$BIN --selftest-dictation speech.wav --speech apple|parakeet-ultra --style exact|clean|polish [--long] [--realtime] [--prewarm] [--twice]
+                                                        # --prewarm loads the polish model at "key down"; --twice times a warm second polish
+$BIN --selftest-dictation-pipe speech.wav --speech apple|parakeet-ultra   # audio from before the speech model was ready isn't lost
+$BIN --selftest-hud out.png                             # the floating dictation bar in five states
+$BIN --selftest-enhance apple /tmp/s.aiff               # notes via Apple on-device model
+$BIN --selftest-enhance apple /tmp/s.aiff --context 600 # force the long-meeting chunking path
+$BIN --selftest-enhance apple meeting.json              # notes from a saved meeting.json, no audio (also exercises decoding)
+$BIN --selftest-enhance ollama /tmp/s.aiff --model qwen3:8b
+$BIN --selftest-audio-clients                           # which processes use mic/speakers now
+```
+
+Each prints `SELFTEST OK` or `SELFTEST ERROR: …` and exits. Self-test runs don't start the call detector.
+
+## Layout
+
+```
+Minutes/
+  App/            MinutesApp (scenes: main Window "main", Settings, MenuBarExtra), AppModel (root state + actions), SelfTest
+  Models/         Meeting (+ TranscriptSegment, Voice, ChatMessage, NoteTemplate), MeetingStore (JSON persistence),
+                  People (Person, PeopleStore, SpeakerNames: naming for one call or everywhere)
+  Audio/          MicCapture (AVAudioEngine + voice processing), SystemAudioCapture (CATapDescription + aggregate device), MonoResampler
+  Transcription/  Transcription (SpeechEngine, SpeechBackend protocol, AppleSpeechBackend, LiveStreamTranscriber), Parakeet (models, runtime,
+                  ParakeetBackend, UtteranceSegmenter), SpeakerSeparation (speaker model, analysis), VoiceMatcher (lines → voices),
+                  RecordingSession (orchestrates a recording; hands a FinishedRecording to AppModel)
+  AI/             LLMClient (Apple on-device / Private Cloud Compute / downloaded MLX model / Anthropic / Ollama / OpenAI-compatible, streaming),
+                  LocalLLM (MLX model catalog, downloads, MLXLanguageModel), NotesWriter (prompting + long-meeting map-reduce),
+                  NotesEngine (UI-facing state), Prompts, ModelManager (all downloads: Apple speech, Parakeet, MLX, Ollama),
+                  HubCatalog (live "Top 10 on Hugging Face" lists)
+  Dictation/      DictationController (state machine), HotkeyMonitor (event tap), DictationRecognizer (Apple DictationTranscriber /
+                  Parakeet + DictationMic), DictationText (cleanup, voice commands, AI polish), TextInserter (paste + clipboard
+                  restore), DictationHUD (floating bar), DictationHistory (+ window), DictationSettings (enums + settings keys)
+  Calendar/       CalendarService (EventKit, per-calendar visibility, "only real meetings" filter)
+  Detection/      CallDetector (polls Core Audio process objects for mic/speaker use by watched apps), Notifier
+  Views/          ContentView (+ sidebar, home, menu bar), MeetingDetailView, MarkdownView, SettingsView, DetectionSettingsView
+  Support/        AppSettings (UserDefaults keys/defaults), Keychain, Fmt, MarkdownExport, MeetingFiles (readable notes/transcript files)
+tools/make-icon.swift   regenerates AppIcon.appiconset
+```
+
+## How it works
+
+- **Recording** (`RecordingSession.start`): asks for mic permission → prepares the speech engine (Apple: makes sure the model for the locale is installed via `AssetInventory`; Parakeet: loads the model) → creates two `LiveStreamTranscriber`s → starts `MicCapture` (→ Me) and `SystemAudioCapture` (→ Them). If the system tap fails, it records the mic only and shows a warning banner. Volatile (in-progress) results show live; final results go to `MeetingStore.appendSegment`, which merges consecutive lines from the same speaker. "Resume recording" offsets timestamps by the existing duration.
+- **Device changes**: when the default input or output device changes mid-recording (AirPods, a headset, display speakers), `MicCapture` rebuilds its `AVAudioEngine` and `SystemAudioCapture` rebuilds its tap and aggregate device on the new one. They are driven by Core Audio default-device listeners plus `AVAudioEngineConfigurationChange`, debounced, with up to 3 retries. `LiveStreamTranscriber` fills the gap with silence (measured against uptime) so Me and Them timestamps stay in step. If a restart fails, a banner says which stream stopped.
+- **Speech engines** (`SpeechEngine`, setting `speechEngine`: `apple` or a `ParakeetModel` raw value). `LiveStreamTranscriber` owns resampling, levels, the audio file and gap filling, and hands mono audio to a `SpeechBackend`:
+  - `AppleSpeechBackend`: one `SpeechAnalyzer` per stream; Apple does the segmenting and live (volatile) results.
+  - `ParakeetBackend`: Parakeet reads up to 15 s at a time and has no streaming results, so `UtteranceSegmenter` splits the audio itself. It ends a line after 0.7 s of quiet (an energy gate over a tracked noise floor), cuts at the quietest point once a line reaches 14 s, and re-transcribes the line so far every 1.2 s for the live preview. Both streams share one loaded `ParakeetRuntime` (`AsrManager` is an actor), which is freed 10 minutes after the last use.
+  - `SpeechEngine.current` falls back to Apple's if the chosen Parakeet model was removed. Imported files use the same engine (`Transcription.transcribeFile`).
+- **Speakers** (setting `separateSpeakers`, on by default): during a call "Them" stays one label. When the recording stops, `RecordingSession` hands over a `FinishedRecording` (this recording's unjoined lines + the call audio; written to a temp file when recordings aren't kept). `AppModel.recordingFinished` runs `NotesEngine.separateSpeakers` before writing notes:
+  - `SpeakerSeparation.analyze`: FluidAudio's offline pipeline (pyannote community-1 segmentation, WeSpeaker voiceprints, VBx clustering) → who spoke when + a voiceprint per speaker. ~20 s for a 17-minute meeting. The model (~22 MB) downloads the first time it's needed.
+  - `VoiceMatcher.assign`: lines that span a change of speaker are split at sentence ends (timed by character share); each line goes to the speaker with the most overlap; speakers with < 2 s of talk are dropped as noise. Speakers are numbered by first appearance, and a voiceprint within cosine 0.6 of an earlier voice in the meeting (a resumed recording) reuses it.
+  - `MeetingStore.replaceLines` swaps this recording's stored lines (matched by id: live joining keeps the first line's id, and `appendSegment(notBefore:)` never joins across recordings) for the relabeled, re-joined ones.
+  - Labels (`Meeting.label(for:)`): the voice's name, else "Speaker N" when 2+ voices appear, else "Them". Used by the transcript, prompts, chat and Markdown export. Click a name (or a chip in the People row) to name it; known people (ranked by voice similarity) and calendar attendees are suggested.
+- **People** (`PeopleStore`, `~/Library/Application Support/Minutes/People.json`): names can be for one call or everywhere.
+  - "Recognize this voice in other calls" (on by default) links the voice to a `Person` (found by name, or added, with the voice's voiceprint; up to 8 kept). Off = `Voice.name` only, `personID` nil.
+  - A linked voice stores a copy of the person's name, so meeting.json stays self-contained; `SpeakerNames.renamePerson` rewrites it in every meeting. Renaming a linked voice to a new name renames the person everywhere; to a known person's name, links it to them.
+  - After each call (and import), `PeopleStore.recognize` labels new unnamed voices whose best match is ≥ 0.6 cosine and 0.05 clear of the runner-up, each person once. On AMI meetings: same people across sessions scored 0.92–0.97, different people ≤ 0.34. Setting `recognizePeople`.
+  - Settings › People lists them: rename (everywhere) or forget (deletes voiceprints; past calls keep the name, unlinked).
+  - Imported files are labeled the same way (`.recording` lines).
+- **Audio format**: all capture goes through `MonoResampler` (downmix → the backend's format: Apple's `bestAvailableAudioFormat`, currently 16 kHz Int16 mono, or 16 kHz Float32 for Parakeet) and is optionally written as 16-bit `me-<ts>.caf` / `them-<ts>.caf`.
+- **Notes**: `NotesWriter.enhance` streams Markdown. The model's first line is `TITLE: …` (or a bold line), split off by `Prompts.splitTitle` and used as the title only if the user hasn't set one. When the prompt doesn't fit the model's context (`LLMClient.contextTokens()`), the transcript is packed into chunks → per-chunk notes → merged until it fits → final pass.
+  - Token counts (`LLMClient.tokenCount`) are exact for Apple's on-device model (`SystemLanguageModel.tokenCount(for:)`). For other providers, `LLMClient.estimateTokens` estimates by script: ~3 characters a token for Latin script, 1 for Chinese/Japanese/Korean, 2 for everything else. Measured on Apple's tokenizer: English 4.6, Japanese 1.7, Chinese 1.2.
+  - If a model still says the prompt is too long (`LLMError.contextExceeded`, mapped from `LanguageModelError.contextSizeExceeded` and from HTTP 400/413 "too long" errors), a per-part call is split in half and retried, and the final pass retries with 40% less room (per-part notes are reused).
+  - The on-device model runs with `.permissiveContentTransformations` guardrails, meant for reworking the user's own content. Guardrail, refusal, language and rate-limit errors get their own messages.
+- **Providers** (`AppSettings.Key.provider`): `apple` (default, `SystemLanguageModel`, ~8K context), `applePCC` (`PrivateCloudComputeLanguageModel`), `mlx` (a downloaded open model, setting `mlxModel` = Hugging Face id; `MLXLanguageModel` in the same `LanguageModelSession` code path as Apple's; context = the context setting), `anthropic` (key in Keychain, default model `claude-sonnet-5-5`), `ollama` (native `/api/chat`, `num_ctx` = the context setting), `openai` (any `/chat/completions` server).
+  - MLX models load on first use and are evicted 5 minutes after the last request (30 while dictation polishes) (`MLXUsage`). With "Keep it loaded" (setting `keepModelLoaded`, Settings › AI and Settings › Dictation), `MLXUsage.applyKeepLoaded` — run at launch and on every settings change — loads the chosen model at once (prewarm) and never unloads it; switching models evicts the previously held one. Gemma 4 E4B held this way: ~4.2 GB footprint, loaded within 5 s of launch. Models are created without `.reasoning`, so Qwen-style thinking is switched off.
+- **Top 10 on Hugging Face** (Models tab, `HubCatalog`): notes — the most downloaded `mlx-community` text-generation models this month, filtered to architectures MLXLLM 3.33 loads (`HubCatalog.supportedTypes`, copied from the package's private registry — update it when bumping mlx-swift-lm), quantized, not coder/embedding/vision/etc., ≥ 0.6 GB and ≤ 60% of RAM, one quantization per model. Speech — all ten Parakeet-family models FluidAudio runs (`ParakeetModel`), ranked by their repos' downloads. MLX models that always reason (R1-style) are retried with `.reasoning` declared; their thinking stays out of the notes.
+  - `ParakeetModel.filesDirectory` is where files really land (some FluidAudio folder names are nested); the 110M model also fetches a ~100 MB CTC head (`companionFolders`), removed with it.
+- **Downloaded models** live in `~/Library/Application Support/Minutes/Models/`: `MLX/` (Hugging Face cache layout, kept apart from `~/.cache/huggingface`; `.minutes-complete` marks a finished download), `Parakeet/<folder>` and `Speakers/`. Ollama models live in Ollama.
+- **Dictation** (Settings › Dictation, off by default; setting keys in `AppSettings.DictationKey`): dictate into any app.
+  - `HotkeyMonitor`: a session `CGEvent` tap on the main run loop (needs Accessibility; `DictationController.refresh` retries every 3 s until granted, and follows settings via `UserDefaults.didChangeNotification`). The shortcut is a right-hand modifier or fn on its own (observed via flagsChanged + device-dependent flag bits) or a recorded key combination (swallowed). Esc is swallowed only while dictating.
+  - Modes (`dictationTrigger`): hold to talk (a press under 0.3 s, or a modifier used with another key within 1.5 s, cancels quietly; the bar appears after 0.18 s) or press to start/stop (a modifier toggles on a tap under 0.45 s).
+  - Speed: the mic opens first and `DictationPipe` keeps audio (up to a minute) until the speech model is ready, so the bar says "Listening" at once and the first words aren't lost. Key down also prewarms the polishing model (`LLMClient.prewarm` → `LanguageModelSession.prewarm()`; for MLX that loads weights and compiles shaders), and MLX models stay loaded 30 min instead of 5 while dictation polishes. Apple's analyzer uses `modelRetention: .lingering`. `TextInserter` returns right after ⌘V and restores the clipboard in the background (a quick second dictation keeps the original clipboard). Measured with Gemma 4 E4B: polish 5.6 s cold from disk, 0.4 s warm; Parakeet text 0.06 s after release.
+  - Recognizer (`dictationSpeech`): Apple `DictationTranscriber` (`progressiveShortDictation`, or `progressiveLongDictation` in press mode; live words; People + calendar attendees as `contextualStrings`; it handles "new line" and fillers itself) or a downloaded Parakeet model (whole clip on stop, previews every ~0.9 s). `DictationMic` is a plain `AVAudioEngine` input, no voice processing.
+  - Text (`dictationStyle`): exact; cleaned up (`DictationText.clean`: fillers, stutters except "that that", "new line"/"new paragraph" — a comma before a break stays only after a greeting or sign-off — and "scratch that"); polished by the notes model (`LLMClient(settings:)`, 8 s timeout, falls back to cleaned up).
+  - `TextInserter` puts the text on the clipboard (marked transient for clipboard managers), sends ⌘V using the layout's "v" key, then restores the clipboard if nothing else touched it. No Accessibility or an active password field (secure input) → the text is left on the clipboard and the bar says so.
+  - While a meeting records, `RecordingSession.setMicMuted` feeds "Me" silence during a dictation (timestamps keep running).
+  - History (`dictationHistory`, on by default): `Dictation.json` beside `Meetings/`, newest first, last 1000; window "Dictation History" (also from the menu bar, with "Copy Last Dictation").
+- **Call detection**: every 1.5 s, `AudioProcesses.snapshot()` reads `kAudioHardwarePropertyProcessObjectList` plus per-process `IsRunningInput/Output` and `BundleID`. Helper processes map to their app (bundle prefix; WebKit GPU → Safari; bare CLI processes → `process:<name>`). A watched app triggers after 2 s of mic (or speaker, if enabled) use → notification with a "Start Recording" action, or auto-start. When detection started the recording and auto-stop is on, it stops after 20 s with no mic *and* no speaker use from that app.
+- **Storage**: `<meetings folder>/<uuid>/meeting.json` (+ `.caf` audio + readable files). The folder defaults to `~/Library/Application Support/Minutes/Meetings`; Settings › General › Files changes it (setting `meetingsFolder`, a path). `MeetingStore.changeFolder` saves everything, then moves each meeting folder (off the main thread; saves wait meanwhile) or just switches, and reloads. A chosen folder that's missing at launch (unplugged drive) isn't recreated: Minutes uses the default for that session and says so in the sidebar. Stores opened on a throwaway folder (self-tests) never write the setting.
+  - Readable files (`MeetingFiles`): "2026-11-28 Title.md" (notes: Markdown, plain text, Rich Text, Word, HTML) and "2026-11-28 Title – Transcript.md" (Markdown, plain text, SRT, WebVTT), settings `notesFileFormat`/`transcriptFileFormat`. Written 2 s after a save (`exportNow`), skipped when nothing that goes into them changed; `Meeting.exportedFiles` records the names so a rename or format change removes the old ones (only names the app wrote). Rich Text/Word are built from `MarkdownView.parse` blocks with AppKit fonts (no WebKit). Changing a format rewrites every meeting's files. `voices` (id, name, voiceprint, person link) and each line's `voice` are stored there too. Known people are in `People.json` beside `Meetings/`; it's left untouched if it can't be read. Saves are debounced (0.8 s); `saveNow` on stop and quit.
+  - Decoding is tolerant: the custom `init(from:)` extensions at the bottom of `Meeting.swift` fill in defaults for missing keys and unknown enum values. **When you add a property to `Meeting`, `TranscriptSegment` or `ChatMessage`, add it there too.**
+  - A file that still fails to decode (a key with the wrong type) is left untouched, logged (subsystem `com.devenio.Minutes`, category `store`), and listed at the bottom of the sidebar with a "Show" button. API keys live in the Keychain, service `com.devenio.Minutes`.
+
+## Status
+
+Verified working:
+- File and streaming transcription (`--selftest-file/stream`)
+- Notes with the Apple on-device model, including the chunked path; notes via Ollama
+- Parakeet Ultra: download, file transcription (English, German) and the live path with previews (`--selftest-stream --realtime`)
+- MLX: download of Qwen 3.5 4B and notes through `MLXLanguageModel`
+- Files: every notes/transcript format, rename cleanup, moving the meetings folder (`--selftest-files`); the Word file renders with headings, lists and checkboxes
+- Dictation: cleanup rules (10 cases), Apple and Parakeet recognizers on a recorded clip (exact/cleaned/polished; polish ~0.9 s with Apple's model), the floating bar's look, the shortcut watcher starting with Accessibility on
+- Top 10: live lists; downloaded and ran Llama 3.2 1B (notes), Parakeet 110M and Bark 3.0 Clean (transcription) from them
+- People: AMI ES2004a named → all 4 recognized in ES2004b (same people, later session), none in IS1009a (other people); rename everywhere and forget (`--selftest-people`)
+- Speakers: a real 4-person AMI meeting (ES2004a) → 4 voices; a synthetic 3-voice call (two similar male TTS voices merge into one); the relabel path incl. a resumed recording (`--selftest-relabel`); the transcript look (`--render`)
+- Ollama pull/delete API format; Models tab UI; Calendars tab with real calendars
+- Call detector live list and trigger ("Call detected in …" log entry)
+
+**Not yet verified end to end:**
+- A real live recording: the mic and System Audio Recording TCC prompts haven't been accepted yet. Especially check `SystemAudioCapture` (aggregate device + tap) and `MicCapture` with voice processing on (macOS VP can hand over a multi-channel format — `MonoResampler` takes channel 0 when there are more than 2 channels).
+- Switching the input or output device mid-recording (the restart and gap-padding paths).
+- Parakeet in a real recording (mic + system audio at once, with voice processing); the energy-based pause detection on real room noise.
+- The new Models-tab download rows, cancel, and remove (only exercised through the self-tests).
+- Naming a speaker by clicking, and the People settings tab (the popover and tab haven't been clicked through; the naming logic is exercised by `--selftest-people`).
+- Recognition across different call apps/codecs (only tested on AMI recordings from the same room).
+- The Files settings (folder picker, move dialog, format pickers) and the Top 10 lists in the UI (exercised through self-tests only); gpt-oss and other always-reasoning MLX models (the retry path is untested).
+- Dictation in real apps: the shortcut, live microphone, pasting and clipboard restore (headless tests can't press keys or paste); which apps ignore a synthetic ⌘V; fn/Globe on Macs where macOS claims the key.
+- Auto-stop when a call ends; the notification "Start Recording" action (notifications were off for the app at last check).
+- Anthropic and Private Cloud Compute note generation (no key; PCC reports available).
+- Multi-chunk merge rounds in `NotesWriter.condense` on a genuinely long meeting.
+
+Ideas / TODO:
+- Feed calendar attendee names to the analyzer as contextual vocabulary (`AnalysisContext`).
+- Let users tick action-item checkboxes in rendered notes (currently read-only).
+- Echo-cancellation fallback: de-duplicate "Me" lines that match "Them" when VP is off.
+- Export to Apple Notes / Notion / Google Docs; follow-up email draft button.
+- Floating "meeting detected" panel as an alternative to notifications.
+- Unit tests (none yet) — good first targets: `Prompts.splitTitle`, `NotesWriter.pack`, `MarkdownView.parse`, `MeetingStore.appendSegment` merging.
+
+## Conventions
+
+- Keep the views thin; actions live on `AppModel`, state on the `@Observable` services.
+- `@MainActor @Observable` for services; audio callbacks run off the main thread and hop with `Task { @MainActor in … }`.
+- Don't commit build output, `*.log`, `tmp/` or `Config/Signing.local.xcconfig` (see `.gitignore`).
+- License: PolyForm Noncommercial 1.0.0 (`LICENSE`). Brand assets and rules: `Brand/`, `docs/brand.md`; regenerate with `swift tools/make-brand.swift` and the app's `--selftest-brand-shots`.
