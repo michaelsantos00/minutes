@@ -272,6 +272,14 @@ final class LiveStreamTranscriber: @unchecked Sendable {
         }
     }
 
+    /// Times this stream from `uptime` instead of its first buffer, so both
+    /// streams of a recording share a clock: one whose audio starts later
+    /// (the system tap takes a moment to set up) begins with silence.
+    /// Call before the first `append`.
+    func startClock(at uptime: TimeInterval) {
+        lock.withLock { clockStart = uptime }
+    }
+
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         defer { lock.unlock() }
@@ -308,7 +316,8 @@ final class LiveStreamTranscriber: @unchecked Sendable {
             return
         }
         let gap = (bufferStart - clockStart) - Double(framesFed) / rate
-        guard gap > 0.5 else { return }
+        // Later gaps are only filled when they're clearly a hole, not callback jitter.
+        guard gap > (framesFed == 0 ? 0.02 : 0.5) else { return }
         guard gap < 300 else {
             // Too long to be a device switch; start measuring afresh.
             self.clockStart = bufferStart - Double(framesFed) / rate

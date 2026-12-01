@@ -84,6 +84,12 @@ private final class DefaultDeviceListener {
 /// Captures the default input device with AVAudioEngine. When the input
 /// changes mid-recording (AirPods connect, a headset is unplugged) the engine
 /// stops itself; this rebuilds it on the new device and carries on.
+///
+/// The mic is read as it is, without Apple's voice processing. On macOS,
+/// voice processing changes the shared microphone for every app using it, so
+/// the call app sends a quieter, thinner voice with dropouts, and it turns
+/// down other audio. Echo from your speakers is taken out of the transcript
+/// instead (`EchoFilter`).
 final class MicCapture {
     var onBuffer: ((AVAudioPCMBuffer) -> Void)?
     /// A message when the mic stopped and couldn't be restarted; nil once it's back.
@@ -94,16 +100,14 @@ final class MicCapture {
     private var engine: AVAudioEngine?
     private var engineDevice: AudioDeviceID?
     private var configObserver: NSObjectProtocol?
-    private var echoCancellation = false
     private var running = false
     private var restartGeneration = 0
     private var recentRestarts: [TimeInterval] = []
 
     private var deviceListener: DefaultDeviceListener?
 
-    func start(echoCancellation: Bool) throws {
+    func start() throws {
         try queue.sync {
-            self.echoCancellation = echoCancellation
             try startEngine()
             running = true
         }
@@ -124,19 +128,6 @@ final class MicCapture {
     private func startEngine() throws {
         let engine = AVAudioEngine()
         let input = engine.inputNode
-        if echoCancellation {
-            do {
-                try input.setVoiceProcessingEnabled(true)
-                input.voiceProcessingOtherAudioDuckingConfiguration =
-                    AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
-            } catch {
-                print("[Minutes] Voice processing unavailable: \(error)")
-            }
-        }
-        // Voice processing needs the output side of the engine running too.
-        _ = engine.mainMixerNode
-        engine.mainMixerNode.outputVolume = 0
-
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw CaptureError.noMicrophone }
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
@@ -147,7 +138,6 @@ final class MicCapture {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
-            try? input.setVoiceProcessingEnabled(false)
             throw error
         }
         self.engine = engine
@@ -166,7 +156,6 @@ final class MicCapture {
         guard let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        try? engine.inputNode.setVoiceProcessingEnabled(false)
         self.engine = nil
         engineDevice = nil
     }
@@ -456,7 +445,7 @@ final class MonoResampler {
             } else if channels == 2 {
                 for i in 0..<frames { dst[i] = (src[0][i] + src[1][i]) * 0.5 }
             } else {
-                // Mono, or voice-processed multi-channel input where channel 0 is the processed mic.
+                // Mono, or a multi-channel input (an audio interface): channel 0.
                 dst.update(from: src[0], count: frames)
             }
         } else if let src = buffer.int16ChannelData {

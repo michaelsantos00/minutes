@@ -97,14 +97,18 @@ final class AppModel {
 
     /// Moves (or just switches) to another meetings folder. Returns a message
     /// for anything that didn't go to plan.
-    func changeMeetingsFolder(to url: URL, moveMeetings: Bool) async -> String? {
+    func changeMeetingsFolder(to url: URL, move: MeetingStore.FolderContents?) async -> String? {
         guard !recorder.isBusy else { return "Stop recording before changing the meetings folder." }
         do {
-            fileUpdate = moveMeetings ? "Moving meetings…" : nil
+            fileUpdate = move == nil ? nil : "Moving…"
             defer { fileUpdate = nil }
-            let result = try await store.changeFolder(to: url, moveMeetings: moveMeetings)
+            let result = try await store.changeFolder(to: url, move: move) { done, total in
+                self.fileUpdate = "Moving… \(min(done + 1, total)) of \(total)"
+            }
             guard result.failed.isEmpty else {
-                return "\(result.failed.count) meeting\(result.failed.count == 1 ? "" : "s") couldn't be moved and stayed in the old folder."
+                let count = result.failed.count
+                let what = move == .everything ? "item" : "meeting"
+                return "\(count) \(what)\(count == 1 ? "" : "s") couldn't be moved and stayed in the old folder. Something with the same name may already be in the new folder."
             }
             return nil
         } catch {

@@ -12,6 +12,8 @@ import AppKit
 ///   Minutes --selftest-people first.wav second.wav [other.wav…] [--engine parakeet-ultra]
 ///   Minutes --selftest-files meeting.json [--out dir]  (every notes/transcript format, rename cleanup, moving folders)
 ///   Minutes --selftest-popular                  (top 10 on Hugging Face)
+///   Minutes --selftest-echo [them.wav me.wav] [--engine parakeet-ultra]  (echo removal; with two
+///                                               recordings, a call on speakers where your mic hears them)
 ///   Minutes --selftest-dictation-text           (cleanup rules)
 ///   Minutes --selftest-dictation speech.wav [--speech apple|parakeet-ultra] [--style exact|clean|polish] [--long]
 ///   Minutes --selftest-hud out.png              (the floating bar, in a few states)
@@ -63,6 +65,9 @@ enum SelfTest {
         } else if let i = args.firstIndex(of: "--selftest-speakers"), i + 1 < args.count {
             let path = args[i + 1]
             run { try await speakersTest(path, engine: engine, resume: args.contains("--resume")) }
+        } else if let i = args.firstIndex(of: "--selftest-echo") {
+            let paths = Array(args[(i + 1)...].prefix { !$0.hasPrefix("--") })
+            run { try await echoTest(paths, engine: engine) }
         } else if let i = args.firstIndex(of: "--selftest-download"), i + 1 < args.count {
             let name = args[i + 1]
             run { try await downloadTest(name) }
@@ -144,6 +149,140 @@ enum SelfTest {
         }
         await transcriber.finish()
         out("wrote \(cafURL.path)")
+    }
+
+    /// Echo removal: fixed cases first. Given two recordings (what they say,
+    /// what you say), it then builds a call on speakers: your mic hears them
+    /// through the room, and you answer 0.35 s after they stop, so your
+    /// answer and the echo can land in one line. Both streams are transcribed
+    /// and "Me" is cleaned; it should keep your words and lose theirs.
+    static func echoTest(_ paths: [String], engine: SpeechEngine) async throws {
+        func line(_ speaker: Speaker, _ start: Double, _ end: Double, _ text: String) -> TranscriptSegment {
+            TranscriptSegment(speaker: speaker, start: start, end: end, text: text)
+        }
+        let cases: [(name: String, them: [TranscriptSegment], me: TranscriptSegment, expect: String?)] = [
+            ("echo only", [line(.them, 10, 13, "We should ship the new build on Friday.")],
+             line(.me, 10.05, 13.2, "we should ship the new build on friday"), nil),
+            ("echo, then your answer", [line(.them, 20, 23, "Can you send me the slides after the call?")],
+             line(.me, 20.05, 25.5, "Can you send me the slides after the call? Yes, I'll send them tonight."),
+             "Yes, I'll send them tonight."),
+            ("misheard echo", [line(.them, 30, 33, "The budget review moved to next Thursday morning.")],
+             line(.me, 30.05, 33.1, "the budget we view moved to next thursday morning"), nil),
+            ("a word, while they say it", [line(.them, 40, 40.4, "Okay.")],
+             line(.me, 40.05, 40.5, "Okay."), nil),
+            ("the same word, after they finish", [line(.them, 50, 50.4, "Right.")],
+             line(.me, 51.2, 51.5, "Right."), "Right."),
+            ("you repeat their words later", [line(.them, 60, 62, "Let's meet at the coffee shop on Main Street.")],
+             line(.me, 63.5, 66, "Wait, the coffee shop on Main Street?"), "Wait, the coffee shop on Main Street?"),
+            ("only small words in common", [line(.them, 80, 83, "I think it is going to be fine for the team.")],
+             line(.me, 80.5, 83, "And what is the plan for the launch?"), "And what is the plan for the launch?"),
+            ("echo in the middle", [line(.them, 90, 93, "We should ship the new build on Friday.")],
+             line(.me, 89, 95, "Sure. We should ship the new build on Friday. So that works for me."),
+             "Sure. So that works for me."),
+            ("echo across two of their lines", [line(.them, 100, 101.5, "We could try the"),
+                                                line(.them, 101.5, 103, "other vendor instead.")],
+             line(.me, 100.05, 103.1, "We could try the other vendor instead."), nil),
+            ("headphones: no echo", [line(.them, 110, 113, "How was your weekend?")],
+             line(.me, 113.5, 115, "Great, thanks for asking."), "Great, thanks for asking."),
+        ]
+        var failures: [String] = []
+        for c in cases {
+            let cleaned = EchoFilter.clean(c.them + [c.me])
+            let got = cleaned.first { $0.speaker == .me }?.text
+            let ok = got == c.expect && cleaned.filter { $0.speaker == .them } == c.them
+            out("\(ok ? "ok  " : "FAIL") \(c.name): \(got.map { "\"\($0)\"" } ?? "removed")")
+            if !ok { failures.append(c.name) }
+        }
+        guard failures.isEmpty else { throw LLMError.notConfigured("Echo cases failed: \(failures.joined(separator: ", "))") }
+        guard paths.count >= 2 else { return }
+
+        out("engine: \(engine.name)")
+        let rate = 16_000.0
+        let theirs = try monoSamples(paths[0], rate: rate)
+        let mine = try monoSamples(paths[1], rate: rate)
+        let answer = theirs.count + Int(0.35 * rate)
+        let total = answer + mine.count + Int(0.5 * rate)
+        var remote = [Float](repeating: 0, count: total)
+        var mic = [Float](repeating: 0, count: total)
+        var alone = [Float](repeating: 0, count: total)
+        for (i, s) in theirs.enumerated() { remote[i] = s }
+        // Speakers → room → mic: a direct path and two reflections.
+        for (delay, gain) in [(0.012, Float(0.35)), (0.045, 0.15), (0.11, 0.07)] {
+            let d = Int(delay * rate)
+            for (i, s) in theirs.enumerated() where i + d < total { mic[i + d] += s * gain }
+        }
+        for (i, s) in mine.enumerated() {
+            mic[answer + i] += s
+            alone[answer + i] = s
+        }
+        for i in mic.indices { mic[i] += Float.random(in: -0.001...0.001) }
+
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("minutes-echo-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func transcribe(_ samples: [Float], _ name: String, as speaker: Speaker) async throws -> [TranscriptSegment] {
+            let url = folder.appendingPathComponent(name + ".caf")
+            try writeMono(samples, rate: rate, to: url)
+            var lines = try await Transcription.transcribeFile(url: url, engine: engine, localeIdentifier: "")
+            for i in lines.indices { lines[i].speaker = speaker }
+            return lines
+        }
+        let them = try await transcribe(remote, "them", as: .them)
+        let me = try await transcribe(mic, "mic", as: .me)
+        let yours = try await transcribe(alone, "you", as: .me)
+        let cleaned = EchoFilter.clean(them + me).filter { $0.speaker == .me }
+        func show(_ title: String, _ lines: [TranscriptSegment]) {
+            out(title)
+            for l in lines { out("  [\(String(format: "%.2f", l.start))-\(String(format: "%.2f", l.end))] \(l.text)") }
+        }
+        show("them:", them)
+        show("me, as the mic heard it:", me)
+        show("me, echo removed:", cleaned)
+        show("me, without echo (reference):", yours)
+
+        func keys(_ lines: [TranscriptSegment]) -> Set<String> {
+            Set(lines.flatMap { EchoFilter.words(in: $0).map(\.key) })
+        }
+        let onlyTheirs = keys(them).subtracting(keys(yours))
+        let yourWords = keys(yours)
+        func share(_ part: Set<String>, of whole: Set<String>) -> Double {
+            whole.isEmpty ? 0 : Double(part.intersection(whole).count) / Double(whole.count)
+        }
+        let echoBefore = share(keys(me), of: onlyTheirs)
+        let echoAfter = share(keys(cleaned), of: onlyTheirs)
+        let kept = share(keys(cleaned), of: yourWords)
+        out(String(format: "their words in Me: %.0f%% before, %.0f%% after; your words kept: %.0f%%",
+                   echoBefore * 100, echoAfter * 100, kept * 100))
+        guard echoBefore >= 0.3 else {
+            out("The echo wasn't transcribed in the first place, so this run shows little.")
+            return
+        }
+        guard echoAfter <= 0.15 else { throw LLMError.notConfigured("Echo left in Me") }
+        guard kept >= 0.8 else { throw LLMError.notConfigured("Your own words were removed") }
+    }
+
+    /// A file's audio as mono samples at `rate`.
+    private static func monoSamples(_ path: String, rate: Double) throws -> [Float] {
+        let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+        guard let input = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+              let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)
+        else { throw TranscriptionError.unreadableFile }
+        try file.read(into: input)
+        guard let mono = MonoResampler(outputFormat: format).convert(input), let data = mono.floatChannelData?[0] else {
+            throw TranscriptionError.unreadableFile
+        }
+        return Array(UnsafeBufferPointer(start: data, count: Int(mono.frameLength)))
+    }
+
+    private static func writeMono(_ samples: [Float], rate: Double, to url: URL) throws {
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let data = buffer.floatChannelData?[0]
+        else { throw TranscriptionError.unreadableFile }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { data.update(from: $0.baseAddress!, count: samples.count) }
+        let file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        try file.write(from: buffer)
     }
 
     /// Transcribes a file as call audio ("Them"), tells the speakers apart and
@@ -359,10 +498,52 @@ enum SelfTest {
         guard survived else { throw LLMError.notConfigured("A hostile exportedFiles entry deleted something") }
         try? FileManager.default.removeItem(at: decoy)
 
-        let result = try await store.changeFolder(to: rootB, moveMeetings: true)
-        let moved = MeetingStore.meetingFolders(in: rootB).count, left = MeetingStore.meetingFolders(in: rootA).count
-        out("moved \(result.moved), failed \(result.failed.count) · now \(moved) in the new folder, \(left) in the old · store sees \(store.meetings.count) · root is new: \(store.rootURL.lastPathComponent == "B")")
+        // Moving: A → B takes everything, B → C only the meetings. Other
+        // things in the folder: a file, a folder, a hidden file, and one whose
+        // name is already taken in B (it stays put). Finder's .DS_Store doesn't count.
+        let fm = FileManager.default
+        try Data("agenda".utf8).write(to: rootA.appendingPathComponent("Agenda.txt"))
+        try fm.createDirectory(at: rootA.appendingPathComponent("Exports"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: rootA.appendingPathComponent("Exports/old notes.md"))
+        try Data("h".utf8).write(to: rootA.appendingPathComponent(".hidden"))
+        try Data("a".utf8).write(to: rootA.appendingPathComponent("Clash.txt"))
+        try Data("finder".utf8).write(to: rootA.appendingPathComponent(".DS_Store"))
+        try fm.createDirectory(at: rootB, withIntermediateDirectories: true)
+        try Data("b".utf8).write(to: rootB.appendingPathComponent("Clash.txt"))
+        let others = MeetingStore.otherItems(in: rootA).map(\.lastPathComponent)
+        out("other items in A: \(others)")
+
+        final class Steps: @unchecked Sendable { var list: [String] = [] }
+        let steps = Steps()
+        let result = try await store.changeFolder(to: rootB, move: .everything) { done, total in steps.list.append("\(done)/\(total)") }
+        let listing = { (url: URL) in ((try? fm.contentsOfDirectory(atPath: url.path)) ?? []).sorted() }
+        let inB = listing(rootB), inA = listing(rootA)
+        out("everything: moved \(result.moved), failed \(result.failed) · progress \(steps.list.joined(separator: " ")) · store sees \(store.meetings.count) · root is B: \(store.rootURL.lastPathComponent == "B")")
+        out("  B: \(inB)")
+        out("  A: \(inA)")
+        let clashKept = (try? String(contentsOf: rootB.appendingPathComponent("Clash.txt"), encoding: .utf8)) == "b"
+        let everythingOK = Set(others) == [".hidden", "Agenda.txt", "Clash.txt", "Exports"]
+            && result.moved == 4 && result.failed == ["Clash.txt"]
+            && inA == [".DS_Store", "Clash.txt"] && clashKept
+            && fm.fileExists(atPath: rootB.appendingPathComponent("Exports/old notes.md").path)
+            && MeetingStore.meetingFolders(in: rootB).count == 1 && store.meetings.count == 1
+            && steps.list.first == "0/5" && steps.list.last == "5/5"
+
+        let rootC = folder.appendingPathComponent("C")
+        let second = try await store.changeFolder(to: rootC, move: .meetings)
+        let inC = listing(rootC)
+        out("meetings only: moved \(second.moved), failed \(second.failed) · C: \(inC) · left in B: \(MeetingStore.otherItems(in: rootB).map(\.lastPathComponent))")
+        let meetingsOK = second.moved == 1 && second.failed.isEmpty && inC == [id.uuidString]
+            && MeetingStore.otherItems(in: rootB).count == 4 && store.meetings.count == 1
+
+        let rootD = folder.appendingPathComponent("D")
+        let third = try await store.changeFolder(to: rootD, move: nil)
+        let stayOK = third.moved == 0 && listing(rootC) == [id.uuidString] && store.meetings.isEmpty
+        out("don't move: C still has the meeting: \(listing(rootC) == [id.uuidString]) · store sees \(store.meetings.count)")
         out("setting untouched: \(UserDefaults.standard.string(forKey: AppSettings.Key.meetingsFolder) ?? "")")
+        guard everythingOK else { throw LLMError.notConfigured("Moving everything went wrong") }
+        guard meetingsOK else { throw LLMError.notConfigured("Moving only the meetings went wrong") }
+        guard stayOK else { throw LLMError.notConfigured("Switching without moving went wrong") }
     }
 
     static func dictationTextTest() async throws {

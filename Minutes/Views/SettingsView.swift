@@ -39,7 +39,13 @@ struct GeneralSettingsView: View {
     @AppStorage(AppSettings.Key.notesFormat) private var notesFormat = NotesFileFormat.markdown.rawValue
     @AppStorage(AppSettings.Key.transcriptFormat) private var transcriptFormat = TranscriptFileFormat.markdown.rawValue
     @State private var chosenFolder: URL?
+    /// What's in the current folder when another one is chosen.
+    @State private var meetingsHere = 0
+    @State private var othersHere: [String] = []
     @State private var folderMessage: String?
+    @State private var openAtLogin = LoginItem.isEnabled || LoginItem.needsApproval
+    @State private var loginNeedsApproval = LoginItem.needsApproval
+    @State private var loginMessage: String?
 
     var body: some View {
         Form {
@@ -47,6 +53,22 @@ struct GeneralSettingsView: View {
                 TextField("Your name", text: $userName)
             } footer: {
                 Text("Used to attribute your lines and your action items in the notes.")
+            }
+            Section {
+                Toggle("Open Minutes at login", isOn: Binding(get: { openAtLogin }, set: setOpenAtLogin))
+                if loginNeedsApproval {
+                    HStack {
+                        Text("Allow Minutes in Login Items to finish turning this on.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open Login Items…") { LoginItem.openSystemSettings() }
+                    }
+                }
+                if let loginMessage {
+                    Text(loginMessage).font(.caption).foregroundStyle(.orange)
+                }
+            } footer: {
+                Text("Minutes starts when you log in, so call detection and dictation are ready. You can also change this in System Settings › General › Login Items.")
             }
             Section("Recording") {
                 Picker("Transcribe with", selection: $speechEngine) {
@@ -78,8 +100,8 @@ struct GeneralSettingsView: View {
                     if on { app.models.downloadSpeakers() }
                 }
                 Toggle(isOn: $echo) {
-                    Text("Echo cancellation")
-                    Text("Stops the other side of the call from bleeding into your mic when you're on speakers.")
+                    Text("Remove echo from your side")
+                    Text("When you're on speakers, your mic also hears the call. Minutes leaves those words out of \"Me\" without changing your microphone, so you sound the same on the call.")
                 }
                 Toggle(isOn: $keepAudio) {
                     Text("Keep audio recordings")
@@ -104,7 +126,7 @@ struct GeneralSettingsView: View {
                 HStack {
                     Button("Show in Finder") { NSWorkspace.shared.open(app.store.rootURL) }
                     if !app.store.isDefaultFolder {
-                        Button("Use Minutes' Own Folder") { chosenFolder = MeetingStore.defaultRoot }
+                        Button("Use Minutes' Own Folder") { propose(MeetingStore.defaultRoot) }
                             .disabled(app.recorder.isBusy || app.fileUpdate != nil)
                     }
                 }
@@ -133,13 +155,22 @@ struct GeneralSettingsView: View {
         }
         .formStyle(.grouped)
         .confirmationDialog(moveTitle, isPresented: Binding(get: { chosenFolder != nil }, set: { if !$0 { chosenFolder = nil } })) {
-            Button("Move Meetings") { switchFolder(move: true) }
-            Button("Don't Move") { switchFolder(move: false) }
+            if othersHere.isEmpty {
+                Button("Move Meetings") { switchFolder(move: .meetings) }
+            } else {
+                Button("Move Everything") { switchFolder(move: .everything) }
+                Button("Move Meetings Only") { switchFolder(move: .meetings) }
+            }
+            Button("Don't Move") { switchFolder(move: nil) }
             Button("Cancel", role: .cancel) { chosenFolder = nil }
         } message: {
             Text(moveMessage)
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshLoginItem()
+        }
         .task {
+            refreshLoginItem()
             app.models.refreshParakeet()
             app.models.refreshSpeakers()
             await app.models.refreshSpeech()
@@ -149,16 +180,46 @@ struct GeneralSettingsView: View {
 
 extension GeneralSettingsView {
     private var moveTitle: String {
-        "Move your meetings to “\(chosenFolder?.lastPathComponent ?? "")”?"
+        let name = chosenFolder?.lastPathComponent ?? ""
+        return othersHere.isEmpty ? "Move your meetings to “\(name)”?" : "Move everything to “\(name)”?"
     }
 
     private var moveMessage: String {
         guard let chosenFolder else { return "" }
-        let count = app.store.meetings.count
+        let current = app.store.rootURL.lastPathComponent
         let there = MeetingStore.meetingFolders(in: chosenFolder).count
-        var text = "Moving takes your \(count) meeting\(count == 1 ? "" : "s") and their recordings with you. If you don't move them, they stay in the current folder and Minutes shows what's in the new one."
+        var text = "“\(current)” has \(meetingsHere) meeting\(meetingsHere == 1 ? "" : "s")"
+        if othersHere.isEmpty {
+            text += ". Moving takes them and their recordings with you."
+        } else {
+            let names = othersHere.prefix(3).map { "“\($0)”" }.joined(separator: ", ")
+            let more = othersHere.count > 3 ? " and \(othersHere.count - 3) more" : ""
+            text += " and \(othersHere.count) other item\(othersHere.count == 1 ? "" : "s") (\(names)\(more)). Move Everything takes all of it; Move Meetings Only leaves the other items where they are."
+        }
+        text += " If you don't move anything, it stays in the current folder and Minutes shows what's in the new one."
         if there > 0 { text += " The new folder already has \(there) meeting\(there == 1 ? "" : "s"); they'll show up too." }
         return text
+    }
+
+    private func setOpenAtLogin(_ on: Bool) {
+        loginMessage = LoginItem.set(on)
+        refreshLoginItem()
+    }
+
+    /// Login Items can change in System Settings while this is open.
+    private func refreshLoginItem() {
+        openAtLogin = LoginItem.isEnabled || LoginItem.needsApproval
+        loginNeedsApproval = LoginItem.needsApproval
+    }
+
+    /// Asks what to bring along, unless the current folder is empty.
+    private func propose(_ url: URL) {
+        let root = app.store.rootURL
+        guard url.standardizedFileURL != root.standardizedFileURL else { return }
+        meetingsHere = MeetingStore.meetingFolders(in: root).count
+        othersHere = MeetingStore.otherItems(in: root).map(\.lastPathComponent)
+        chosenFolder = url
+        if meetingsHere == 0 && othersHere.isEmpty { switchFolder(move: nil) }
     }
 
     private func displayPath(_ url: URL) -> String {
@@ -176,13 +237,13 @@ extension GeneralSettingsView {
         panel.message = "Choose where Minutes keeps your meetings"
         panel.directoryURL = app.store.rootURL.deletingLastPathComponent()
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        chosenFolder = url
+        propose(url)
     }
 
-    private func switchFolder(move: Bool) {
+    private func switchFolder(move: MeetingStore.FolderContents?) {
         guard let url = chosenFolder else { return }
         chosenFolder = nil
-        Task { folderMessage = await app.changeMeetingsFolder(to: url, moveMeetings: move) }
+        Task { folderMessage = await app.changeMeetingsFolder(to: url, move: move) }
     }
 }
 

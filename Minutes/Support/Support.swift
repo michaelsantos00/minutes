@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import AppKit
+import ServiceManagement
 
 extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -125,7 +126,8 @@ struct AppSettings {
     var recognizePeople: Bool { d.bool(forKey: Key.recognizePeople) }
     var notesFormat: NotesFileFormat { NotesFileFormat(rawValue: d.string(forKey: Key.notesFormat) ?? "") ?? .markdown }
     var transcriptFormat: TranscriptFileFormat { TranscriptFileFormat(rawValue: d.string(forKey: Key.transcriptFormat) ?? "") ?? .markdown }
-    var echoCancellation: Bool { d.bool(forKey: Key.echo) }
+    /// Leave out of "Me" what your mic hears of the call through your speakers.
+    var removeEcho: Bool { d.bool(forKey: Key.echo) }
     var keepAudio: Bool { d.bool(forKey: Key.keepAudio) }
     var autoEnhance: Bool { d.bool(forKey: Key.autoEnhance) }
     var useCalendar: Bool { d.bool(forKey: Key.useCalendar) }
@@ -180,6 +182,32 @@ struct AppSettings {
 }
 
 // MARK: - Keychain
+
+/// "Open at login". macOS keeps this (System Settings › General › Login
+/// Items), not Minutes' settings, and the user can change it there, so it's
+/// read fresh rather than stored.
+enum LoginItem {
+    static var isEnabled: Bool { SMAppService.mainApp.status == .enabled }
+    /// Turned on, but macOS wants the user to allow it in Login Items.
+    static var needsApproval: Bool { SMAppService.mainApp.status == .requiresApproval }
+
+    /// Returns a message if macOS refused.
+    static func set(_ on: Bool) -> String? {
+        let service = SMAppService.mainApp
+        do {
+            if on {
+                try service.register()
+            } else if service.status != .notRegistered {
+                try service.unregister()
+            }
+            return nil
+        } catch {
+            return "Couldn't change Open at Login: \(error.localizedDescription)"
+        }
+    }
+
+    static func openSystemSettings() { SMAppService.openSystemSettingsLoginItems() }
+}
 
 enum Keychain {
     static let service = "com.devenio.Minutes"

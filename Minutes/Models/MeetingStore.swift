@@ -328,6 +328,24 @@ final class MeetingStore {
         return folders.filter { FileManager.default.fileExists(atPath: $0.appendingPathComponent("meeting.json").path) }
     }
 
+    /// Everything else in a meetings folder: files and folders someone put
+    /// there. Finder's own bookkeeping files don't count.
+    static func otherItems(in root: URL) -> [URL] {
+        let items = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        let meetings = Set(meetingFolders(in: root).map(\.lastPathComponent))
+        return items
+            .filter { !meetings.contains($0.lastPathComponent) && ![".DS_Store", ".localized"].contains($0.lastPathComponent) }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    /// What moves along when the meetings folder changes.
+    enum FolderContents {
+        /// Only the meeting folders (audio included).
+        case meetings
+        /// The meeting folders and everything else in the folder.
+        case everything
+    }
+
     enum FolderError: LocalizedError {
         case nested
         var errorDescription: String? {
@@ -337,16 +355,18 @@ final class MeetingStore {
 
     struct FolderMove {
         var moved = 0
-        /// Meeting folders that couldn't be moved; they stay in the old folder.
+        /// Items that couldn't be moved; they stay in the old folder.
         var failed: [String] = []
     }
 
-    /// Switches to another meetings folder. With `moveMeetings`, every meeting
-    /// folder (audio included) moves there first; otherwise they stay where
-    /// they are and Minutes shows what's in the new folder. Ones that can't
-    /// move (or already exist there) are left in the old folder and reported.
+    /// Switches to another meetings folder. With `move`, the meeting folders
+    /// (audio included), or everything in the folder, move there first;
+    /// without it they stay where they are and Minutes shows what's in the new
+    /// folder. Anything that can't move (or whose name is already taken there)
+    /// is left in the old folder and reported. `progress` gets (done, total).
     @discardableResult
-    func changeFolder(to newRoot: URL, moveMeetings: Bool) async throws -> FolderMove {
+    func changeFolder(to newRoot: URL, move: FolderContents?,
+                      progress: (@MainActor @Sendable (Int, Int) -> Void)? = nil) async throws -> FolderMove {
         let old = rootURL.standardizedFileURL
         let new = newRoot.standardizedFileURL
         guard new != old else { return FolderMove() }
@@ -356,24 +376,27 @@ final class MeetingStore {
         try FileManager.default.createDirectory(at: new, withIntermediateDirectories: true)
 
         var result = FolderMove()
-        if moveMeetings {
+        if let move {
             moving = true
-            let folders = Self.meetingFolders(in: old)
+            let items = Self.meetingFolders(in: old) + (move == .everything ? Self.otherItems(in: old) : [])
             result = await Task.detached(priority: .userInitiated) {
                 var result = FolderMove()
-                for folder in folders {
-                    let target = new.appendingPathComponent(folder.lastPathComponent, isDirectory: true)
+                for (index, item) in items.enumerated() {
+                    await progress?(index, items.count)
+                    let target = new.appendingPathComponent(item.lastPathComponent)
                     do {
+                        // moveItem never replaces anything either; this just skips the attempt.
                         guard !FileManager.default.fileExists(atPath: target.path) else {
-                            result.failed.append(folder.lastPathComponent)
+                            result.failed.append(item.lastPathComponent)
                             continue
                         }
-                        try FileManager.default.moveItem(at: folder, to: target)
+                        try FileManager.default.moveItem(at: item, to: target)
                         result.moved += 1
                     } catch {
-                        result.failed.append(folder.lastPathComponent)
+                        result.failed.append(item.lastPathComponent)
                     }
                 }
+                await progress?(items.count, items.count)
                 return result
             }.value
         }

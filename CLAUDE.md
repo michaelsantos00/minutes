@@ -40,7 +40,7 @@ $BIN --selftest-speakers call.wav --engine parakeet-ultra [--resume] [--names "S
 $BIN --selftest-relabel call.wav --engine parakeet-ultra  # the after-recording relabel path in a throwaway store, incl. a resumed recording
 $BIN --selftest-people a.wav b.wav [c.wav…] --engine parakeet-ultra  # name everyone in a, check recognition in the rest, rename + forget (throwaway stores)
 $BIN --selftest-enhance mlx /tmp/s.aiff --model mlx-community/Qwen3.5-4B-4bit
-$BIN --selftest-files meeting.json [--out dir]           # every notes/transcript file format, rename cleanup, moving the meetings folder (throwaway folders)
+$BIN --selftest-files meeting.json [--out dir]           # every notes/transcript file format, rename cleanup, moving the meetings folder: everything / meetings only / nothing (throwaway folders)
 $BIN --selftest-popular                                 # the live "Top 10 on Hugging Face" lists
 $BIN --selftest-dictation-text                          # dictation cleanup rules + paste key, Accessibility, shortcut watcher
 $BIN --selftest-dictation speech.wav --speech apple|parakeet-ultra --style exact|clean|polish [--long] [--realtime] [--prewarm] [--twice]
@@ -52,6 +52,8 @@ $BIN --selftest-enhance apple /tmp/s.aiff --context 600 # force the long-meeting
 $BIN --selftest-enhance apple meeting.json              # notes from a saved meeting.json, no audio (also exercises decoding)
 $BIN --selftest-enhance ollama /tmp/s.aiff --model qwen3:8b
 $BIN --selftest-audio-clients                           # which processes use mic/speakers now
+$BIN --selftest-echo [them.wav me.wav] [--engine parakeet-ultra]  # echo removal: fixed cases; with two recordings, a simulated
+                                                        # call on speakers (your mic hears them) transcribed and cleaned
 ```
 
 Each prints `SELFTEST OK` or `SELFTEST ERROR: …` and exits. Self-test runs don't start the call detector.
@@ -63,9 +65,9 @@ Minutes/
   App/            MinutesApp (scenes: main Window "main", Settings, MenuBarExtra), AppModel (root state + actions), SelfTest
   Models/         Meeting (+ TranscriptSegment, Voice, ChatMessage, NoteTemplate), MeetingStore (JSON persistence),
                   People (Person, PeopleStore, SpeakerNames: naming for one call or everywhere)
-  Audio/          MicCapture (AVAudioEngine + voice processing), SystemAudioCapture (CATapDescription + aggregate device), MonoResampler
+  Audio/          MicCapture (plain AVAudioEngine input, no voice processing), SystemAudioCapture (CATapDescription + aggregate device), MonoResampler
   Transcription/  Transcription (SpeechEngine, SpeechBackend protocol, AppleSpeechBackend, LiveStreamTranscriber), Parakeet (models, runtime,
-                  ParakeetBackend, UtteranceSegmenter), SpeakerSeparation (speaker model, analysis), VoiceMatcher (lines → voices),
+                  ParakeetBackend, UtteranceSegmenter), SpeakerSeparation (speaker model, analysis), VoiceMatcher (lines → voices; EchoFilter: speaker echo out of "Me"),
                   RecordingSession (orchestrates a recording; hands a FinishedRecording to AppModel)
   AI/             LLMClient (Apple on-device / Private Cloud Compute / downloaded MLX model / Anthropic / Ollama / OpenAI-compatible, streaming),
                   LocalLLM (MLX model catalog, downloads, MLXLanguageModel), NotesWriter (prompting + long-meeting map-reduce),
@@ -83,7 +85,9 @@ tools/make-icon.swift   regenerates AppIcon.appiconset
 
 ## How it works
 
-- **Recording** (`RecordingSession.start`): asks for mic permission → prepares the speech engine (Apple: makes sure the model for the locale is installed via `AssetInventory`; Parakeet: loads the model) → creates two `LiveStreamTranscriber`s → starts `MicCapture` (→ Me) and `SystemAudioCapture` (→ Them). If the system tap fails, it records the mic only and shows a warning banner. Volatile (in-progress) results show live; final results go to `MeetingStore.appendSegment`, which merges consecutive lines from the same speaker. "Resume recording" offsets timestamps by the existing duration.
+- **Recording** (`RecordingSession.start`): asks for mic permission → prepares the speech engine (Apple: makes sure the model for the locale is installed via `AssetInventory`; Parakeet: loads the model) → creates two `LiveStreamTranscriber`s → starts `MicCapture` (→ Me) and `SystemAudioCapture` (→ Them). If the system tap fails, it records the mic only and shows a warning banner. Volatile (in-progress) results show live; final results go to `MeetingStore.appendSegment`, which merges consecutive lines from the same speaker. "Resume recording" offsets timestamps by the existing duration. Both streams are timed from one shared uptime origin (`LiveStreamTranscriber.startClock`), so the stream that starts later (the tap) begins with silence and Me/Them timestamps line up.
+- **No voice processing on the mic**: on macOS, `setVoiceProcessingEnabled` changes the shared microphone for every app. Measured on a Slack huddle (2026-11-30): the call app's mic stream restarted as raw 3-channel input, input gain dropped 1.0 → 0.81, it cut out ~0.8 s three times, and the speakers were ducked to 0.18 even with `duckingLevel: .min`. The caller heard a quiet, thin "transistor radio" voice. So `MicCapture` reads the mic as it is and never touches the output device.
+- **Echo** (setting `echoCancellation`, shown as "Remove echo from your side", on by default): on speakers, the mic also hears the call. `EchoFilter` removes "Me" words that repeat "Them" at about the same time: runs of 3+ words (a local alignment allowing a misheard, missing or extra word; words timed by character share, within 1.5 s), a word or two between two such runs, and a line of 1–2 words that repeats a "Them" line while it was being said (within 0.7 s). Live, each final "Me" line is checked against the "Them" lines so far (`RecordingSession.handle`); on stop, the whole recording is checked again (`EchoFilter.clean` → `MeetingStore.replaceLines`), for "Them" lines that arrived after their echo.
 - **Device changes**: when the default input or output device changes mid-recording (AirPods, a headset, display speakers), `MicCapture` rebuilds its `AVAudioEngine` and `SystemAudioCapture` rebuilds its tap and aggregate device on the new one. They are driven by Core Audio default-device listeners plus `AVAudioEngineConfigurationChange`, debounced, with up to 3 retries. `LiveStreamTranscriber` fills the gap with silence (measured against uptime) so Me and Them timestamps stay in step. If a restart fails, a banner says which stream stopped.
 - **Speech engines** (`SpeechEngine`, setting `speechEngine`: `apple` or a `ParakeetModel` raw value). `LiveStreamTranscriber` owns resampling, levels, the audio file and gap filling, and hands mono audio to a `SpeechBackend`:
   - `AppleSpeechBackend`: one `SpeechAnalyzer` per stream; Apple does the segmenting and live (volatile) results.
@@ -119,8 +123,9 @@ tools/make-icon.swift   regenerates AppIcon.appiconset
   - `TextInserter` puts the text on the clipboard (marked transient for clipboard managers), sends ⌘V using the layout's "v" key, then restores the clipboard if nothing else touched it. No Accessibility or an active password field (secure input) → the text is left on the clipboard and the bar says so.
   - While a meeting records, `RecordingSession.setMicMuted` feeds "Me" silence during a dictation (timestamps keep running).
   - History (`dictationHistory`, on by default): `Dictation.json` beside `Meetings/`, newest first, last 1000; window "Dictation History" (also from the menu bar, with "Copy Last Dictation").
+- **Open at login** (Settings › General): `LoginItem` (in `Support.swift`) wraps `SMAppService.mainApp`. macOS keeps the state (System Settings › General › Login Items), so it isn't a Minutes setting; the toggle re-reads it whenever the app becomes active, and offers "Open Login Items…" when macOS wants approval. Register from the installed app, since the login item points at whichever copy registered it. At login Minutes launches like any other launch (main window included).
 - **Call detection**: every 1.5 s, `AudioProcesses.snapshot()` reads `kAudioHardwarePropertyProcessObjectList` plus per-process `IsRunningInput/Output` and `BundleID`. Helper processes map to their app (bundle prefix; WebKit GPU → Safari; bare CLI processes → `process:<name>`). A watched app triggers after 2 s of mic (or speaker, if enabled) use → notification with a "Start Recording" action, or auto-start. When detection started the recording and auto-stop is on, it stops after 20 s with no mic *and* no speaker use from that app.
-- **Storage**: `<meetings folder>/<uuid>/meeting.json` (+ `.caf` audio + readable files). The folder defaults to `~/Library/Application Support/Minutes/Meetings`; Settings › General › Files changes it (setting `meetingsFolder`, a path). `MeetingStore.changeFolder` saves everything, then moves each meeting folder (off the main thread; saves wait meanwhile) or just switches, and reloads. A chosen folder that's missing at launch (unplugged drive) isn't recreated: Minutes uses the default for that session and says so in the sidebar. Stores opened on a throwaway folder (self-tests) never write the setting.
+- **Storage**: `<meetings folder>/<uuid>/meeting.json` (+ `.caf` audio + readable files). The folder defaults to `~/Library/Application Support/Minutes/Meetings`; Settings › General › Files changes it (setting `meetingsFolder`, a path). Choosing a folder asks what to bring along (skipped when the current folder is empty): the meetings, or, when the folder holds anything else (`MeetingStore.otherItems`: files and folders besides meetings, not `.DS_Store`), "Move Everything" or "Move Meetings Only"; or nothing. `MeetingStore.changeFolder(to:move:progress:)` saves everything, then moves those items (off the main thread; saves wait meanwhile; a name already taken in the new folder stays behind and is reported; Settings shows "Moving… n of N") or just switches, and reloads. The old folder itself is left in place. A chosen folder that's missing at launch (unplugged drive) isn't recreated: Minutes uses the default for that session and says so in the sidebar. Stores opened on a throwaway folder (self-tests) never write the setting.
   - Readable files (`MeetingFiles`): "2026-11-28 Title.md" (notes: Markdown, plain text, Rich Text, Word, HTML) and "2026-11-28 Title – Transcript.md" (Markdown, plain text, SRT, WebVTT), settings `notesFileFormat`/`transcriptFileFormat`. Written 2 s after a save (`exportNow`), skipped when nothing that goes into them changed; `Meeting.exportedFiles` records the names so a rename or format change removes the old ones. meeting.json can come from elsewhere, so `MeetingFiles.exportURL` only lets a regular file directly in the meeting's folder with an export extension be deleted (never "..", hidden files, links or folders). Rich Text/Word are built from `MarkdownView.parse` blocks with AppKit fonts (no WebKit). Changing a format rewrites every meeting's files. `voices` (id, name, voiceprint, person link) and each line's `voice` are stored there too. Known people are in `People.json` beside `Meetings/`; it's left untouched if it can't be read. Saves are debounced (0.8 s); `saveNow` on stop and quit.
   - Decoding is tolerant: the custom `init(from:)` extensions at the bottom of `Meeting.swift` fill in defaults for missing keys and unknown enum values. **When you add a property to `Meeting`, `TranscriptSegment` or `ChatMessage`, add it there too.**
   - A file that still fails to decode (a key with the wrong type) is left untouched, logged (subsystem `com.devenio.Minutes`, category `store`), and listed at the bottom of the sidebar with a "Show" button. API keys live in the Keychain, service `com.devenio.Minutes`.
@@ -141,14 +146,16 @@ Verified working:
 - Call detector live list and trigger ("Call detected in …" log entry)
 
 **Not yet verified end to end:**
-- A real live recording: the mic and System Audio Recording TCC prompts haven't been accepted yet. Especially check `SystemAudioCapture` (aggregate device + tap) and `MicCapture` with voice processing on (macOS VP can hand over a multi-channel format — `MonoResampler` takes channel 0 when there are more than 2 channels).
+- A real live recording: the mic and System Audio Recording TCC prompts haven't been accepted yet. Especially check `SystemAudioCapture` (aggregate device + tap), and that a call app's mic is untouched while Minutes records (no "Changing client description" from coreaudiod for the mic, no gain change, no restarts of the call app's input).
 - Switching the input or output device mid-recording (the restart and gap-padding paths).
-- Parakeet in a real recording (mic + system audio at once, with voice processing); the energy-based pause detection on real room noise.
+- Parakeet in a real recording (mic + system audio at once); the energy-based pause detection on real room noise.
+- Echo removal on a real call on laptop speakers (only simulated: `--selftest-echo`). Someone reading back the other person's words within ~1.5 s can lose those words.
 - The new Models-tab download rows, cancel, and remove (only exercised through the self-tests).
 - Naming a speaker by clicking, and the People settings tab (the popover and tab haven't been clicked through; the naming logic is exercised by `--selftest-people`).
 - Recognition across different call apps/codecs (only tested on AMI recordings from the same room).
 - The Files settings (folder picker, move dialog, format pickers) and the Top 10 lists in the UI (exercised through self-tests only); gpt-oss and other always-reasoning MLX models (the retry path is untested).
 - Dictation in real apps: the shortcut, live microphone, pasting and clipboard restore (headless tests can't press keys or paste); which apps ignore a synthetic ⌘V; fn/Globe on Macs where macOS claims the key.
+- Open at login: the toggle, approval prompt and an actual login (built only).
 - Auto-stop when a call ends; the notification "Start Recording" action (notifications were off for the app at last check).
 - Anthropic and Private Cloud Compute note generation (no key; PCC reports available).
 - Multi-chunk merge rounds in `NotesWriter.condense` on a genuinely long meeting.
@@ -156,7 +163,6 @@ Verified working:
 Ideas / TODO:
 - Feed calendar attendee names to the analyzer as contextual vocabulary (`AnalysisContext`).
 - Let users tick action-item checkboxes in rendered notes (currently read-only).
-- Echo-cancellation fallback: de-duplicate "Me" lines that match "Them" when VP is off.
 - Export to Apple Notes / Notion / Google Docs; follow-up email draft button.
 - Floating "meeting detected" panel as an alternative to notifications.
 - Unit tests (none yet) — good first targets: `Prompts.splitTitle`, `NotesWriter.pack`, `MarkdownView.parse`, `MeetingStore.appendSegment` merging.
