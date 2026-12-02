@@ -70,7 +70,12 @@ struct AppSettings {
         /// Keep the downloaded (MLX) model in memory all the time.
         static let keepModelLoaded = "keepModelLoaded"
         static let callDetection = "callDetection"
-        static let autoStop = "autoStopWhenCallEnds"
+        /// What to do when a recorded meeting seems over: a `MeetingEndAction`.
+        static let meetingEnd = "meetingEndAction"
+        /// Minutes without a word before a meeting counts as over; 0 = never.
+        static let quietMinutes = "meetingEndQuietMinutes"
+        /// Replaced by `meetingEnd`; read once to carry an "off" over.
+        static let legacyAutoStop = "autoStopWhenCallEnds"
         static let hiddenCalendars = "hiddenCalendarIDs"
         static let onlyMeetingEvents = "onlyMeetingEvents"
     }
@@ -82,7 +87,16 @@ struct AppSettings {
     static let defaultLocalContext = 16384
 
     static func registerDefaults() {
-        UserDefaults.standard.register(defaults: [
+        let d = UserDefaults.standard
+        // "Stop recording when the call ends" became "When a meeting seems
+        // over"; someone who had turned it off keeps recording.
+        if let stopped = d.object(forKey: Key.legacyAutoStop) as? Bool {
+            if !stopped, d.object(forKey: Key.meetingEnd) == nil {
+                d.set(MeetingEndAction.off.rawValue, forKey: Key.meetingEnd)
+            }
+            d.removeObject(forKey: Key.legacyAutoStop)
+        }
+        d.register(defaults: [
             Key.userName: NSFullUserName(),
             Key.locale: "",
             Key.speechEngine: "apple",
@@ -105,7 +119,8 @@ struct AppSettings {
             Key.localContext: defaultLocalContext,
             Key.keepModelLoaded: false,
             Key.callDetection: "notify",
-            Key.autoStop: true,
+            Key.meetingEnd: MeetingEndAction.ask.rawValue,
+            Key.quietMinutes: 5,
             Key.onlyMeetingEvents: false,
         ])
     }
@@ -134,7 +149,8 @@ struct AppSettings {
     var onlyMeetingEvents: Bool { d.bool(forKey: Key.onlyMeetingEvents) }
     /// "notify", "auto" or "off"
     var callDetection: String { d.string(forKey: Key.callDetection) ?? "notify" }
-    var autoStop: Bool { d.bool(forKey: Key.autoStop) }
+    var meetingEnd: MeetingEndAction { MeetingEndAction(rawValue: d.string(forKey: Key.meetingEnd) ?? "") ?? .ask }
+    var quietMinutes: Int { max(0, d.integer(forKey: Key.quietMinutes)) }
     var provider: String { d.string(forKey: Key.provider) ?? Self.defaultProvider }
     var providerKind: LLMClient.Provider { LLMClient.Provider(rawValue: provider) ?? .apple }
     var anthropicModel: String {

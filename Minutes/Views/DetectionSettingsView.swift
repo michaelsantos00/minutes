@@ -7,7 +7,8 @@ import UserNotifications
 struct CallDetectionSettingsView: View {
     @Environment(AppModel.self) private var app
     @AppStorage(AppSettings.Key.callDetection) private var mode = "notify"
-    @AppStorage(AppSettings.Key.autoStop) private var autoStop = true
+    @AppStorage(AppSettings.Key.meetingEnd) private var meetingEnd = MeetingEndAction.ask
+    @AppStorage(AppSettings.Key.quietMinutes) private var quietMinutes = 5
     @State private var notificationStatus: UNAuthorizationStatus?
 
     var body: some View {
@@ -22,14 +23,32 @@ struct CallDetectionSettingsView: View {
                     Text("Start recording automatically").tag("auto")
                     Text("Don't watch").tag("off")
                 }
-                Toggle(isOn: $autoStop) {
-                    Text("Stop recording when the call ends")
-                    Text("Waits until the app has been quiet for 20 seconds.")
-                }
-                .disabled(mode == "off")
                 notificationRow
             } footer: {
                 Text("Minutes only checks which apps are using your microphone and speakers. It doesn't listen to anything until a recording starts.")
+            }
+
+            Section {
+                Picker("When a meeting seems over", selection: $meetingEnd) {
+                    Text("Ask whether to stop").tag(MeetingEndAction.ask)
+                    Text("Stop after a \(Int(MeetingEndMonitor.countdown))-second countdown").tag(MeetingEndAction.stop)
+                    Text("Keep recording").tag(MeetingEndAction.off)
+                }
+                Picker(selection: $quietMinutes) {
+                    Text("2 minutes").tag(2)
+                    Text("5 minutes").tag(5)
+                    Text("10 minutes").tag(10)
+                    Text("15 minutes").tag(15)
+                    Text("Never").tag(0)
+                } label: {
+                    Text("Or after a silence of")
+                    Text("Only once someone has spoken, and not while a call app is still in the call.")
+                }
+                .disabled(meetingEnd == .off)
+            } header: {
+                Text("Ending a recording")
+            } footer: {
+                Text("A meeting seems over when the watched app its call is in stops using your microphone and speakers for \(Int(MeetingEndRules.callGrace)) seconds, or when no one has said anything for a while. A card in the top-right corner lets you stop or keep recording.")
             }
 
             Section {

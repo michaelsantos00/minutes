@@ -35,6 +35,9 @@ final class RecordingSession {
     private(set) var micWarning: String?
     private(set) var systemWarning: String?
     var errorMessage: String?
+    /// When either side last said something in this recording (live words
+    /// count too), for noticing that a meeting has gone quiet.
+    @ObservationIgnored private(set) var lastWordsAt: Date?
 
     /// Shown as a banner over the live meeting.
     var warning: String? {
@@ -68,6 +71,7 @@ final class RecordingSession {
         volatileText = [:]
         lines = []
         remoteAudio = nil
+        lastWordsAt = nil
         phase = .preparing("Getting ready…")
         let settings = AppSettings.current
         timeOffset = store[id]?.duration ?? 0
@@ -211,6 +215,7 @@ final class RecordingSession {
         micLevel = 0
         systemLevel = 0
         startedAt = nil
+        lastWordsAt = nil
         capturingSystemAudio = false
         micWarning = nil
         systemWarning = nil
@@ -236,6 +241,7 @@ final class RecordingSession {
 
     private func handle(meetingID id: UUID, speaker: Speaker, text: String,
                         start: TimeInterval, end: TimeInterval, isFinal: Bool) {
+        if meetingID == id, phase == .recording, !text.trimmed.isEmpty { lastWordsAt = Date() }
         if isFinal {
             if meetingID == id { volatileText[speaker] = nil }
             guard !text.isEmpty else { return }

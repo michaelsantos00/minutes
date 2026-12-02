@@ -82,15 +82,12 @@ final class CallDetector {
     private(set) var active: [ActiveApp] = []
     private(set) var log: [Event] = []
 
-    /// The watched app whose call started the current recording.
-    @ObservationIgnored var sourceApp: String?
     @ObservationIgnored weak var app: AppModel?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var previous: [String: ActiveApp] = [:]
     @ObservationIgnored private var triggeredSince: [String: Date] = [:]
     @ObservationIgnored private var quietSince: [String: Date] = [:]
     @ObservationIgnored private var prompted: Set<String> = []
-    @ObservationIgnored private var sourceQuietSince: Date?
     @ObservationIgnored private var nameCache: [String: String] = [:]
 
     static let candidates: [WatchedApp] = [
@@ -192,10 +189,11 @@ final class CallDetector {
         let sorted = current.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         if sorted != active { active = sorted }
 
+        // Ending a recording doesn't depend on how it started.
+        app?.meetingEnd.check(current, watched: watched)
         let mode = AppSettings.current.callDetection
         guard mode != "off" else { return }
         checkForCallStart(current, mode: mode)
-        checkForCallEnd(current)
     }
 
     private func checkForCallStart(_ current: [String: ActiveApp], mode: String) {
@@ -222,48 +220,21 @@ final class CallDetector {
             let event = app.calendar.currentEvent()
             if mode == "auto" {
                 app.startFromDetection(w.bundleID, openWindow: false)
+                let ending = switch AppSettings.current.meetingEnd {
+                case .ask: "Minutes will ask to stop when the call ends."
+                case .stop: "Minutes will stop when the call ends."
+                case .off: "Stop it from the menu bar when you're done."
+                }
                 Notifier.shared.post(
                     title: "Recording \(event.map { "“\($0.title)”" } ?? "your \(w.name) call")",
-                    body: AppSettings.current.autoStop
-                        ? "Minutes will stop when the call ends."
-                        : "Stop it from the menu bar when you're done.")
+                    body: ending)
             } else {
                 Notifier.shared.callDetected(appID: w.bundleID, appName: w.name, eventTitle: event?.title)
             }
         }
     }
 
-    private func checkForCallEnd(_ current: [String: ActiveApp]) {
-        guard let app else { return }
-        guard let source = sourceApp else { return }
-        guard app.recorder.isBusy else {
-            sourceApp = nil
-            sourceQuietSince = nil
-            return
-        }
-        guard AppSettings.current.autoStop, app.recorder.isRecording else { return }
-        let state = current[source]
-        // Speakers count too, so muting yourself doesn't end the recording.
-        if state?.mic == true || state?.speakers == true {
-            sourceQuietSince = nil
-            return
-        }
-        let now = Date()
-        guard let quiet = sourceQuietSince else {
-            sourceQuietSince = now
-            return
-        }
-        if now.timeIntervalSince(quiet) >= 20 {
-            let name = watched.first { $0.bundleID == source }?.name ?? "The"
-            record("\(name) call ended — stopped recording")
-            sourceApp = nil
-            sourceQuietSince = nil
-            app.stopRecording()
-            Notifier.shared.post(title: "Call ended", body: "Minutes stopped recording and is writing up your notes.")
-        }
-    }
-
-    private func record(_ text: String) {
+    func record(_ text: String) {
         log.insert(Event(date: Date(), text: text), at: 0)
         if log.count > 50 { log.removeLast(log.count - 50) }
     }
@@ -314,4 +285,320 @@ final class CallDetector {
         nameCache[bundle] = name
         return name
     }
+}
+
+// MARK: - Meeting end
+
+/// What to do when a recorded meeting seems to be over.
+enum MeetingEndAction: String, CaseIterable {
+    /// A popup asks whether to stop.
+    case ask
+    /// The popup counts down, then the recording stops.
+    case stop
+    /// Keep recording until told otherwise.
+    case off
+}
+
+/// Decides when the meeting being recorded seems to be over: the watched
+/// app its call was in stopped using the mic and speakers, or no one has
+/// said anything for a while. Free of the app, so the self-test can run it
+/// on a made-up timeline.
+struct MeetingEndRules {
+    enum Reason: Equatable {
+        /// The app the call was in stopped using the mic and speakers.
+        case callEnded(app: String)
+        /// No words for this many minutes.
+        case quiet(minutes: Int)
+    }
+
+    /// A watched app using audio at one moment.
+    struct App {
+        var name: String
+        /// In a call by its watch settings (the mic, or the speakers if chosen).
+        var inCall: Bool
+        /// Using the mic or the speakers at all. A call you've muted yourself
+        /// in still plays the others, so this keeps it going.
+        var busy: Bool
+    }
+
+    /// How long an app has to be quiet before its call counts as over.
+    static let callGrace: TimeInterval = 10
+    /// How long an app has to be in a call during the recording before it
+    /// counts as the meeting's call, so a mic check or a voice search doesn't.
+    static let minimumCall: TimeInterval = 20
+
+    private struct Call {
+        var name: String
+        var time: TimeInterval = 0
+        var quietSince: Date?
+    }
+
+    private var calls: [String: Call] = [:]
+    private var lastStep: Date?
+    /// The calls whose end the current reason is about.
+    private var ended: Set<String> = []
+    /// Silence only counts after words heard later than this.
+    private var quietFloor = Date.distantPast
+    private(set) var reason: Reason?
+    /// When `reason` appeared.
+    private(set) var since: Date?
+
+    /// `callApp` is the watched app whose call started the recording; it
+    /// counts as the meeting's call from the start.
+    init(callApp: String? = nil, name: String = "") {
+        if let callApp { calls[callApp] = Call(name: name, time: Self.minimumCall) }
+    }
+
+    /// Moves time on to `now`. `apps` holds the watched apps using audio,
+    /// `lastWords` when anyone last said something, and `quietMinutes` the
+    /// silence that ends a meeting (0 = never).
+    mutating func step(now: Date, apps: [String: App], lastWords: Date?, quietMinutes: Int) {
+        // Time asleep doesn't count as time in a call.
+        let elapsed = lastStep.map { min(max(now.timeIntervalSince($0), 0), 5) } ?? 0
+        lastStep = now
+        for (id, app) in apps where app.inCall {
+            calls[id, default: Call(name: app.name)].time += elapsed
+        }
+        for id in Array(calls.keys) {
+            if let app = apps[id] { calls[id]?.name = app.name }
+            if apps[id]?.busy == true {
+                calls[id]?.quietSince = nil
+            } else if calls[id]?.quietSince == nil {
+                calls[id]?.quietSince = now
+            }
+        }
+
+        // Take back a reason that no longer holds.
+        switch reason {
+        case .callEnded:
+            if ended.contains(where: { apps[$0]?.busy == true }) { clear() }
+        case .quiet:
+            if let lastWords, let since, lastWords > since { clear() }
+        case nil:
+            break
+        }
+        guard reason == nil else { return }
+
+        let meetingCalls = calls.filter { $0.value.time >= Self.minimumCall }
+        let allOver = meetingCalls.values.allSatisfy { call in
+            call.quietSince.map { now.timeIntervalSince($0) >= Self.callGrace } ?? false
+        }
+        if !meetingCalls.isEmpty, allOver,
+           let main = meetingCalls.max(by: { $0.value.time < $1.value.time }) {
+            reason = .callEnded(app: main.value.name)
+            ended = Set(meetingCalls.keys)
+            since = now
+            return
+        }
+
+        // Silence ends a meeting only after someone has spoken, and never
+        // while a call is still going on (people can be quiet on a call).
+        let callGoingOn = apps.values.contains(where: \.inCall)
+            || meetingCalls.values.contains { $0.quietSince == nil }
+        if quietMinutes > 0, !callGoingOn, let lastWords, lastWords > quietFloor,
+           now.timeIntervalSince(lastWords) >= TimeInterval(quietMinutes * 60) {
+            reason = .quiet(minutes: quietMinutes)
+            since = now
+        }
+    }
+
+    /// "Keep recording": forget the calls that ended (a new call in the same
+    /// app counts afresh), or count silence again only after new words.
+    mutating func keep(now: Date) {
+        switch reason {
+        case .callEnded:
+            for id in ended { calls[id] = nil }
+        case .quiet:
+            quietFloor = now
+        case nil:
+            break
+        }
+        clear()
+    }
+
+    private mutating func clear() {
+        reason = nil
+        since = nil
+        ended = []
+    }
+}
+
+/// Watches a recording for the end of its meeting and shows the popup that
+/// asks whether to stop, or counts down to stopping (setting `meetingEnd`).
+@MainActor @Observable
+final class MeetingEndMonitor {
+    enum Card: Equatable {
+        /// The meeting seems over. With a deadline, the recording stops then.
+        case ending(MeetingEndRules.Reason, deadline: Date?)
+        /// Stopped from the popup, or by its countdown.
+        case stopped(automatically: Bool)
+    }
+
+    static let countdown: TimeInterval = 15
+
+    private(set) var card: Card?
+    private(set) var meetingTitle = ""
+    /// How long the meeting had been recorded when the popup appeared.
+    private(set) var recordedFor: TimeInterval = 0
+    /// Notes get written once the recording stops.
+    private(set) var notesComing = false
+
+    @ObservationIgnored weak var app: AppModel?
+    @ObservationIgnored private var rules = MeetingEndRules()
+    @ObservationIgnored private var pendingCallApp: String?
+    @ObservationIgnored private var recordingStarted: Date?
+    @ObservationIgnored private var meetingID: UUID?
+    @ObservationIgnored private var timer: Task<Void, Never>?
+    @ObservationIgnored private lazy var panel = MeetingEndPanel(monitor: self)
+
+    /// Call just before a recording starts. `callApp` is the watched app
+    /// whose call started it, if call detection did.
+    func recordingWillStart(callApp: String?) {
+        pendingCallApp = callApp
+    }
+
+    /// Called on every call-detector poll with the apps using audio now.
+    func check(_ current: [String: CallDetector.ActiveApp], watched: [WatchedApp]) {
+        guard let app else { return }
+        let recorder = app.recorder
+        guard recorder.isRecording, let started = recorder.startedAt else {
+            recordingStarted = nil
+            if case .ending = card { show(nil) }
+            return
+        }
+        if started != recordingStarted {
+            // A new recording (or a resumed one): start over.
+            recordingStarted = started
+            let source = pendingCallApp
+            pendingCallApp = nil
+            rules = MeetingEndRules(callApp: source, name: watched.first { $0.bundleID == source }?.name ?? "")
+            if card != nil { show(nil) }
+        }
+        let settings = AppSettings.current
+        guard settings.meetingEnd != .off else {
+            if case .ending = card { show(nil) }
+            return
+        }
+
+        var apps: [String: MeetingEndRules.App] = [:]
+        for w in watched {
+            guard let state = current[w.bundleID] else { continue }
+            apps[w.bundleID] = MeetingEndRules.App(
+                name: w.name,
+                inCall: (w.onMic && state.mic) || (w.onSpeakers && state.speakers),
+                busy: state.mic || state.speakers)
+        }
+        let before = rules.reason
+        rules.step(now: Date(), apps: apps, lastWords: recorder.lastWordsAt, quietMinutes: settings.quietMinutes)
+        guard rules.reason != before else { return }
+
+        guard let reason = rules.reason else {
+            app.detector.record("The meeting picked up again")
+            show(nil)
+            return
+        }
+        meetingID = recorder.meetingID
+        let meeting = meetingID.flatMap { app.store[$0] }
+        meetingTitle = meeting?.displayTitle ?? ""
+        recordedFor = (meeting?.duration ?? 0) + Date().timeIntervalSince(started)
+        let automatic = settings.meetingEnd == .stop
+        app.detector.record("\(Self.describe(reason)) — \(automatic ? "stopping soon" : "asked whether to stop")")
+        show(.ending(reason, deadline: automatic ? Date().addingTimeInterval(Self.countdown) : nil))
+    }
+
+    func stopNow(automatically: Bool = false) {
+        guard let app, app.recorder.isRecording, case .ending(let reason, _) = card else { return }
+        app.detector.record("\(Self.describe(reason)) — stopped recording")
+        let settings = AppSettings.current
+        notesComing = settings.autoEnhance && settings.llmConfigured
+        show(.stopped(automatically: automatically))
+        app.stopRecording()
+    }
+
+    func keepRecording() {
+        rules.keep(now: Date())
+        app?.detector.record("Kept recording")
+        show(nil)
+    }
+
+    func showMeeting() {
+        if let app, let meetingID {
+            app.store.selectedID = meetingID
+            app.showWindow()
+        }
+        show(nil)
+    }
+
+    func dismiss() {
+        show(nil)
+    }
+
+    /// The recording was stopped some other way.
+    func recordingStopped() {
+        if case .ending = card { show(nil) }
+    }
+
+    static func describe(_ reason: MeetingEndRules.Reason) -> String {
+        switch reason {
+        case .callEnded(let app): return "\(app.isEmpty ? "The" : app) call ended"
+        case .quiet(let minutes): return "Quiet for \(minutes) minutes"
+        }
+    }
+
+    private func show(_ card: Card?) {
+        self.card = card
+        timer?.cancel()
+        timer = nil
+        switch card {
+        case .ending(_, let deadline?):
+            timer = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+                guard !Task.isCancelled else { return }
+                self?.stopNow(automatically: true)
+            }
+        case .stopped(let automatically):
+            // Stopped on its own: stay up for whoever comes back to the Mac.
+            guard !automatically else { break }
+            timer = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(6))
+                guard !Task.isCancelled else { return }
+                self?.show(nil)
+            }
+        default:
+            break
+        }
+        if card == nil { panel.hide() } else { panel.show() }
+    }
+
+    #if DEBUG
+    /// Puts the popup into a state without a recording, for the self-test.
+    func preview(_ card: Card, title: String, recordedFor: TimeInterval, notesComing: Bool) {
+        self.card = card
+        meetingTitle = title
+        self.recordedFor = recordedFor
+        self.notesComing = notesComing
+    }
+
+    /// Shows the real panel in `card`'s state and returns what it draws.
+    func snapshotPanel(_ card: Card) async -> NSImage? {
+        self.card = card
+        panel.show()
+        try? await Task.sleep(for: .milliseconds(600))
+        let image = panel.snapshot()
+        show(nil)
+        return image
+    }
+
+    /// Shows the question and clicks Keep Recording on the real panel.
+    /// Returns whether the click got through.
+    func clickKeepOnPanel() async -> Bool {
+        show(.ending(.callEnded(app: "Zoom"), deadline: nil))
+        try? await Task.sleep(for: .milliseconds(600))
+        panel.click(at: NSPoint(x: 175, y: 106))
+        try? await Task.sleep(for: .milliseconds(300))
+        let worked = card == nil
+        show(nil)
+        return worked
+    }
+    #endif
 }

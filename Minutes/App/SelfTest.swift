@@ -17,6 +17,7 @@ import AppKit
 ///   Minutes --selftest-dictation-text           (cleanup rules)
 ///   Minutes --selftest-dictation speech.wav [--speech apple|parakeet-ultra] [--style exact|clean|polish] [--long]
 ///   Minutes --selftest-hud out.png              (the floating bar, in a few states)
+///   Minutes --selftest-meeting-end [out.png]    (when a meeting counts as over; the popup, drawn)
 ///   Minutes --selftest-brand-shots docs/images  (README product shots, from the app's views)
 ///   Minutes --selftest-dictation-pipe speech.wav [--speech …]  (audio before the model is ready isn't lost)
 ///   Minutes --selftest-enhance mlx speech.aiff --model mlx-community/Qwen3.5-4B-4bit
@@ -54,6 +55,9 @@ enum SelfTest {
         } else if let i = args.firstIndex(of: "--selftest-hud"), i + 1 < args.count {
             let path = args[i + 1]
             run { try await hudTest(path) }
+        } else if let i = args.firstIndex(of: "--selftest-meeting-end") {
+            let path = i + 1 < args.count && !args[i + 1].hasPrefix("--") ? args[i + 1] : nil
+            run { try await meetingEndTest(path) }
         } else if args.contains("--selftest-popular") {
             run { try await popularTest() }
         } else if let i = args.firstIndex(of: "--selftest-people"), i + 2 < args.count {
@@ -695,7 +699,14 @@ enum SelfTest {
             renderer.scale = 2
             if let image = renderer.nsImage { images.append(image) }
         }
-        // Stack them into one picture.
+        try stacked(images).write(to: URL(fileURLWithPath: path))
+        out("rendered \(images.count) states to \(path)")
+        #endif
+    }
+
+    /// Pictures stacked top to bottom, as PNG data.
+    @MainActor
+    private static func stacked(_ images: [NSImage]) throws -> Data {
         let width = images.map(\.size.width).max() ?? 0
         let height = images.reduce(0) { $0 + $1.size.height }
         let sheet = NSImage(size: NSSize(width: width, height: height))
@@ -709,9 +720,167 @@ enum SelfTest {
         guard let tiff = sheet.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else {
             throw LLMError.notConfigured("Couldn't render")
         }
-        try png.write(to: URL(fileURLWithPath: path))
-        out("rendered \(images.count) states to \(path)")
+        return png
+    }
+
+    /// Steps `MeetingEndRules` through made-up time, 1.5 s at a time like
+    /// the call detector's poll.
+    private final class MeetingTimeline {
+        var rules: MeetingEndRules
+        var t: TimeInterval = 0
+        var lastWords: TimeInterval?
+        let origin = Date(timeIntervalSinceReferenceDate: 800_000_000)
+
+        init(_ rules: MeetingEndRules = MeetingEndRules()) { self.rules = rules }
+
+        /// Returns each change of reason, timed from the start of this run.
+        @discardableResult
+        func run(_ seconds: TimeInterval, apps: [String: MeetingEndRules.App] = [:], talking: Bool = false,
+                 quietMinutes: Int = 5) -> [(at: TimeInterval, reason: MeetingEndRules.Reason?)] {
+            var changes: [(at: TimeInterval, reason: MeetingEndRules.Reason?)] = []
+            let begin = t
+            while t < begin + seconds {
+                t += 1.5
+                if talking { lastWords = t }
+                let before = rules.reason
+                rules.step(now: origin + t, apps: apps, lastWords: lastWords.map { origin + $0 }, quietMinutes: quietMinutes)
+                if rules.reason != before { changes.append((t - begin, rules.reason)) }
+            }
+            return changes
+        }
+
+        func keep() { rules.keep(now: origin + t) }
+    }
+
+    /// When a recorded meeting counts as over, on made-up timelines; with a
+    /// path, also draws the popup in each state.
+    @MainActor
+    static func meetingEndTest(_ path: String?) async throws {
+        typealias App = MeetingEndRules.App
+        let zoom = ["zoom": App(name: "Zoom", inCall: true, busy: true)]
+        // Muted yourself: the mic is off, the others still play.
+        let zoomMuted = ["zoom": App(name: "Zoom", inCall: false, busy: true)]
+        let chrome = ["chrome": App(name: "Google Chrome", inCall: true, busy: true)]
+        var failures: [String] = []
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            out((ok ? "ok    " : "FAIL  ") + name + (detail.isEmpty ? "" : " — " + detail))
+            if !ok { failures.append(name) }
+        }
+        func show(_ changes: [(at: TimeInterval, reason: MeetingEndRules.Reason?)]) -> String {
+            changes.isEmpty ? "no change" : changes.map { c in
+                "\(String(format: "%.1f", c.at)) s: \(c.reason.map(MeetingEndMonitor.describe) ?? "cleared")"
+            }.joined(separator: ", ")
+        }
+
+        // A Zoom call, then it ends.
+        let call = MeetingTimeline()
+        var changes = call.run(60, apps: zoom, talking: true)
+        check("no question during the call", changes.isEmpty, show(changes))
+        changes = call.run(30)
+        check("asks about 10 s after the call app goes quiet",
+              changes.count == 1 && changes[0].reason == .callEnded(app: "Zoom")
+                && (MeetingEndRules.callGrace...MeetingEndRules.callGrace + 3).contains(changes[0].at), show(changes))
+        changes = call.run(3, apps: zoom)
+        check("the call coming back takes it back", changes.count == 1 && changes[0].reason == nil, show(changes))
+        changes = call.run(20)
+        check("asks again when it goes quiet again", changes.first?.reason == .callEnded(app: "Zoom"), show(changes))
+        call.keep()
+        changes = call.run(150)
+        check("Keep Recording: doesn't ask about that call again", changes.isEmpty, show(changes))
+        changes = call.run(300)
+        let quietAt = call.t - 300 + (changes.first?.at ?? 0)
+        check("then asks once it's been quiet 5 minutes since the last words",
+              changes.count == 1 && changes[0].reason == .quiet(minutes: 5) && quietAt - 60 >= 300 && quietAt - 60 < 303,
+              show(changes))
+        changes = call.run(3, talking: true)
+        check("words take the silence question back", changes.count == 1 && changes[0].reason == nil, show(changes))
+
+        // In a room: Chrome uses the mic for a few seconds.
+        let room = MeetingTimeline()
+        room.run(60, talking: true)
+        room.run(6, apps: chrome, talking: true)
+        changes = room.run(60, talking: true)
+        check("a few seconds of mic use isn't a call", changes.isEmpty, show(changes))
+
+        // Silence before anyone has spoken (waiting for people to join).
+        let waiting = MeetingTimeline()
+        changes = waiting.run(900)
+        check("silence doesn't count before anyone speaks", changes.isEmpty, show(changes))
+
+        // Muted on a call where no one speaks for a long time.
+        let muted = MeetingTimeline()
+        muted.run(60, apps: zoom, talking: true)
+        changes = muted.run(900, apps: zoomMuted)
+        check("a muted, silent call is still going on", changes.isEmpty, show(changes))
+
+        // Call detection started the recording, so Zoom counts at once.
+        let detected = MeetingTimeline(MeetingEndRules(callApp: "zoom", name: "Zoom"))
+        detected.run(4, apps: zoom, talking: true)
+        changes = detected.run(20)
+        check("the call that started the recording counts at once", changes.first?.reason == .callEnded(app: "Zoom"), show(changes))
+
+        // Back to back: Zoom ends, a Meet call starts in Chrome.
+        let backToBack = MeetingTimeline()
+        backToBack.run(60, apps: zoom, talking: true)
+        backToBack.run(15)
+        changes = backToBack.run(60, apps: chrome, talking: true)
+        check("the next call doesn't take back the question about the last one", changes.isEmpty, show(changes))
+
+        // Keep Recording through a silence: wait for words before asking again.
+        let silence = MeetingTimeline()
+        silence.run(10, talking: true)
+        changes = silence.run(310)
+        check("asks after 5 quiet minutes", changes.first?.reason == .quiet(minutes: 5), show(changes))
+        silence.keep()
+        changes = silence.run(1800)
+        check("Keep Recording: doesn't ask again in the same silence", changes.isEmpty, show(changes))
+        silence.run(3, talking: true)
+        changes = silence.run(310)
+        check("asks again after new words and another quiet stretch", changes.first?.reason == .quiet(minutes: 5), show(changes))
+        let never = MeetingTimeline()
+        never.run(10, talking: true)
+        changes = never.run(1800, quietMinutes: 0)
+        check("\"Never\" turns silence off", changes.isEmpty, show(changes))
+
+        // The Mac sleeps mid-call: that hour isn't time in a call.
+        var sleepy = MeetingEndRules()
+        let origin = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        sleepy.step(now: origin, apps: chrome, lastWords: nil, quietMinutes: 5)
+        sleepy.step(now: origin + 3600, apps: chrome, lastWords: nil, quietMinutes: 5)
+        sleepy.step(now: origin + 3601, apps: [:], lastWords: nil, quietMinutes: 5)
+        sleepy.step(now: origin + 3630, apps: [:], lastWords: nil, quietMinutes: 5)
+        check("time asleep doesn't make a blip a call", sleepy.reason == nil)
+
+        #if DEBUG
+        if let path {
+            let monitor = MeetingEndMonitor()
+            let states: [(MeetingEndMonitor.Card, Bool)] = [
+                (.ending(.callEnded(app: "Zoom"), deadline: nil), false),
+                (.ending(.quiet(minutes: 5), deadline: Date().addingTimeInterval(11)), false),
+                (.stopped(automatically: true), true),
+            ]
+            var images: [NSImage] = []
+            for (card, notes) in states {
+                monitor.preview(card, title: "Weekly design review", recordedFor: 42 * 60, notesComing: notes)
+                let renderer = ImageRenderer(content: MeetingEndCard(monitor: monitor)
+                    .background(Color(nsColor: .windowBackgroundColor)))
+                renderer.scale = 2
+                if let image = renderer.nsImage { images.append(image) }
+            }
+            // The real panel, while another app is active, as it appears in a call.
+            for (card, _) in states.prefix(2) {
+                if let image = await monitor.snapshotPanel(card) { images.append(image) }
+            }
+            try stacked(images).write(to: URL(fileURLWithPath: path))
+            out("rendered \(images.count) states to \(path) (the last 2 from the panel on screen; app active: \(NSApp.isActive))")
+            let clicked = await monitor.clickKeepOnPanel()
+            check("a click on Keep Recording works without Minutes being active", clicked && !NSApp.isActive)
+        }
         #endif
+
+        guard failures.isEmpty else {
+            throw LLMError.notConfigured("\(failures.count) meeting-end check(s) failed: \(failures.joined(separator: "; "))")
+        }
     }
 
     static func popularTest() async throws {

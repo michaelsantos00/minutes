@@ -14,6 +14,7 @@ final class AppModel {
     let calendar = CalendarService()
     let models = ModelManager()
     let detector = CallDetector()
+    let meetingEnd = MeetingEndMonitor()
     let dictation = DictationController()
     var alertMessage: String?
 
@@ -25,6 +26,7 @@ final class AppModel {
     init() {
         recorder.onFinished = { [weak self] recording in self?.recordingFinished(recording) }
         detector.app = self
+        meetingEnd.app = self
         Notifier.shared.setUp()
         Notifier.shared.onStartRecording = { [weak self] appID in self?.startFromDetection(appID, openWindow: true) }
         Notifier.shared.onOpen = { [weak self] in self?.showWindow() }
@@ -48,13 +50,16 @@ final class AppModel {
 
     // MARK: Recording
 
-    func startNewMeeting(from event: CalendarService.Event? = nil) {
+    /// `callApp` is the watched app whose call this is, when call detection
+    /// started it.
+    func startNewMeeting(from event: CalendarService.Event? = nil, callApp: String? = nil) {
         if recorder.isBusy {
             store.selectedID = recorder.meetingID
             return
         }
         let event = event ?? calendar.currentEvent()
         let meeting = store.create(title: event?.title ?? "", attendees: event?.attendees ?? [], eventID: event?.id)
+        meetingEnd.recordingWillStart(callApp: callApp)
         Task { await recorder.start(meetingID: meeting.id, store: store) }
     }
 
@@ -65,16 +70,17 @@ final class AppModel {
             store.selectedID = recorder.meetingID
             return
         }
-        detector.sourceApp = appID.isEmpty ? nil : appID
-        startNewMeeting()
+        startNewMeeting(callApp: appID.isEmpty ? nil : appID)
     }
 
     func startRecording(_ id: UUID) {
         guard !recorder.isBusy else { return }
+        meetingEnd.recordingWillStart(callApp: nil)
         Task { await recorder.start(meetingID: id, store: store) }
     }
 
     func stopRecording() {
+        meetingEnd.recordingStopped()
         Task { await recorder.stop() }
     }
 
