@@ -184,6 +184,8 @@ struct CalendarSettingsView: View {
     @Environment(AppModel.self) private var app
     @AppStorage(AppSettings.Key.useCalendar) private var useCalendar = true
     @AppStorage(AppSettings.Key.onlyMeetingEvents) private var onlyMeetings = false
+    @AppStorage(AppSettings.Key.addNotesToCalendar) private var addNotes = false
+    @AppStorage(AppSettings.Key.notesCalendar) private var notesCalendar = ""
 
     var body: some View {
         let service = app.calendar
@@ -197,6 +199,29 @@ struct CalendarSettingsView: View {
                 .disabled(!useCalendar)
             } footer: {
                 Text("Minutes uses these events to name recordings and list who attended.")
+            }
+
+            Section {
+                Toggle(isOn: $addNotes) {
+                    Text("Add notes to Calendar when they're written")
+                    Text("The summary and action items go at the end of the meeting's event when you can change it, otherwise in a new event. Everyone invited to an event can see its notes.")
+                }
+                Picker("New events go in", selection: $notesCalendar) {
+                    Text(service.defaultCalendarTitle.map { "Default calendar (\($0))" } ?? "Default calendar").tag("")
+                    ForEach(service.writableCalendars) { calendar in
+                        Text("\(calendar.title) – \(calendar.source)").tag(calendar.id)
+                    }
+                    if !notesCalendar.isEmpty, !service.writableCalendars.contains(where: { $0.id == notesCalendar }) {
+                        Text("A calendar that's gone (uses the default)").tag(notesCalendar)
+                    }
+                }
+            } header: {
+                Text("Meeting notes")
+            } footer: {
+                Text("Someone else's invitation can't be changed, so its notes go in a new event. You can also add a meeting's notes from its Share menu.")
+            }
+            .onChange(of: addNotes) { _, on in
+                if on { Task { _ = await service.ensureAccess() } }
             }
 
             if service.accessDenied {

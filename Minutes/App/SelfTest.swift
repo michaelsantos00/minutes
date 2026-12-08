@@ -21,6 +21,7 @@ import AppKit
 ///   Minutes --selftest-dictation speech.wav [--speech apple|parakeet-ultra] [--style exact|clean|polish] [--long]
 ///   Minutes --selftest-hud out.png              (the floating bar, in a few states)
 ///   Minutes --selftest-meeting-end [out.png]    (when a meeting counts as over; the popup, drawn)
+///   Minutes --selftest-calendar-notes           (what goes into a calendar event, and replacing it)
 ///   Minutes --selftest-brand-shots docs/images  (README product shots, from the app's views)
 ///   Minutes --selftest-dictation-pipe speech.wav [--speech …]  (audio before the model is ready isn't lost)
 ///   Minutes --selftest-enhance mlx speech.aiff --model mlx-community/Qwen3.5-4B-4bit
@@ -61,6 +62,8 @@ enum SelfTest {
         } else if let i = args.firstIndex(of: "--selftest-meeting-end") {
             let path = i + 1 < args.count && !args[i + 1].hasPrefix("--") ? args[i + 1] : nil
             run { try await meetingEndTest(path) }
+        } else if args.contains("--selftest-calendar-notes") {
+            run { try await MainActor.run { try calendarNotesTest() } }
         } else if args.contains("--selftest-popular") {
             run { try await popularTest() }
         } else if let i = args.firstIndex(of: "--selftest-people"), i + 2 < args.count {
@@ -111,6 +114,94 @@ enum SelfTest {
 
     static func out(_ s: String) {
         FileHandle.standardOutput.write(Data((s + "\n").utf8))
+    }
+
+    /// The summary and action items picked out of each template's notes, the
+    /// block's text, and adding it to event notes twice (it replaces itself
+    /// and leaves the call link and anything written after it alone).
+    @MainActor static func calendarNotesTest() throws {
+        var failures: [String] = []
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            out("\(ok ? "ok  " : "FAIL") \(name)\(detail.isEmpty ? "" : ": " + detail)")
+            if !ok { failures.append(name) }
+        }
+        let general = """
+            ## Summary
+            The launch moves to Friday. **Budget** stays as planned.
+
+            ## Key Points
+            ### Budget
+            - **Ads** — $5k for the first week
+
+            ## Decisions
+            - Ship on Friday
+
+            ## Action Items
+            - [ ] **Sarah** — send the draft by Friday
+            - [ ] **Michael** — book the room
+
+            ## Open Questions
+            - Which venue?
+            """
+        let picked = CalendarNotes.highlights(of: general)
+        check("general: summary and action items only",
+              picked.contains("launch moves") && picked.contains("send the draft") && picked.contains("book the room")
+                && !picked.contains("Ads") && !picked.contains("Ship on Friday") && !picked.contains("venue"))
+
+        let client = """
+            ## Summary
+            Acme wants the pilot live in March.
+
+            ## Scope & Requirements
+            - SSO
+
+            ## Action Items
+            ### Us
+            - [ ] **Dana** — send the SOW
+            ### Client
+            - [ ] **Raj** — share the logo files
+
+            ## Next Meeting
+            - Tuesday 10am
+            """
+        let clientPicked = CalendarNotes.highlights(of: client)
+        check("client call: both owners' lists, not the next meeting",
+              clientPicked.contains("### Us") && clientPicked.contains("### Client") && clientPicked.contains("logo files")
+                && !clientPicked.contains("SSO") && !clientPicked.contains("Tuesday"))
+
+        let discovery = "## Summary\nThey need a CRM.\n\n## Pain Points\n- Spreadsheets\n\n## Next Steps\n- Demo on Monday"
+        let discoveryPicked = CalendarNotes.highlights(of: discovery)
+        check("discovery: next steps", discoveryPicked.contains("Demo on Monday") && !discoveryPicked.contains("Spreadsheets"))
+
+        let plain = "- Talked about the launch\n- Sarah sends the draft"
+        check("no headings: all of it", CalendarNotes.highlights(of: plain) == plain)
+
+        var meeting = Meeting(title: "Launch sync")
+        meeting.duration = 1_800
+        meeting.enhancedNotes = general
+        guard let block = CalendarNotes.block(for: meeting) else { throw LLMError.notConfigured("No block for notes") }
+        out("---\n\(block)\n---")
+        check("block: markers, plain text, checkboxes",
+              block.hasPrefix(CalendarNotes.startMarker) && block.hasSuffix(CalendarNotes.endMarker)
+                && block.contains("☐ Sarah — send the draft by Friday") && !block.contains("**") && !block.contains("##"))
+        check("no notes: no block", CalendarNotes.block(for: Meeting(title: "Empty")) == nil)
+
+        let invitation = "Join Zoom Meeting\nhttps://zoom.us/j/123456\n\nAgenda: launch"
+        let once = CalendarNotes.merge(block, into: invitation)
+        check("added after the event's notes", once.hasPrefix(invitation + "\n\n" + CalendarNotes.startMarker))
+        meeting.enhancedNotes = general.replacingOccurrences(of: "book the room", with: "book the big room")
+        let newer = CalendarNotes.block(for: meeting)!
+        let twice = CalendarNotes.merge(newer, into: once + "\n\nP.S. from me")
+        check("added again: replaced, the rest kept",
+              twice.components(separatedBy: CalendarNotes.startMarker).count == 2 && twice.contains("book the big room")
+                && !twice.contains("book the room") && twice.hasPrefix(invitation) && twice.hasSuffix("P.S. from me"))
+        let cut = String(once.prefix(upTo: once.range(of: CalendarNotes.endMarker)!.lowerBound))
+        let mended = CalendarNotes.merge(newer, into: cut)
+        check("end marker deleted: replaced to the end", mended == invitation + "\n\n" + newer)
+        check("empty event: just the block", CalendarNotes.merge(block, into: nil) == block && CalendarNotes.merge(block, into: "  \n") == block)
+        check("found in event notes", CalendarNotes.isIn(once) && !CalendarNotes.isIn(invitation) && !CalendarNotes.isIn(nil))
+
+        guard failures.isEmpty else { throw LLMError.notConfigured("Calendar notes cases failed: \(failures.joined(separator: ", "))") }
     }
 
     static func fileTest(_ path: String, engine: SpeechEngine) async throws {

@@ -52,7 +52,7 @@ targets:
         NSHumanReadableCopyright: "© 2026 Michael Santos"
         NSMicrophoneUsageDescription: Minutes records your microphone so it can transcribe what you say in meetings.
         NSAudioCaptureUsageDescription: Minutes records your Mac's audio output so it can transcribe the other people on your calls.
-        NSCalendarsFullAccessUsageDescription: Minutes reads your calendar to name meetings and list who's attending.
+        NSCalendarsFullAccessUsageDescription: Minutes reads your calendar to name meetings and list who's attending, and can add meeting notes to your events.
         NSSpeechRecognitionUsageDescription: Minutes transcribes your meetings on this Mac.
     settings:
       base:

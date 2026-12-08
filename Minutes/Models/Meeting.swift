@@ -50,6 +50,9 @@ struct Meeting: Codable, Identifiable, Hashable {
     var duration: TimeInterval = 0
     var attendees: [String] = []
     var calendarEventID: String?
+    /// The event the summary and action items were added to (the meeting's
+    /// own, or one Minutes created), so adding them again updates it.
+    var calendarNotesEventID: String?
     var template: NoteTemplate = .general
     var notes: String = ""
     var enhancedNotes: String?
@@ -211,6 +214,7 @@ extension Meeting {
         duration = try c.decodeIfPresent(TimeInterval.self, forKey: .duration) ?? defaults.duration
         attendees = try c.decodeIfPresent([String].self, forKey: .attendees) ?? defaults.attendees
         calendarEventID = try c.decodeIfPresent(String.self, forKey: .calendarEventID)
+        calendarNotesEventID = try c.decodeIfPresent(String.self, forKey: .calendarNotesEventID)
         template = try c.decodeIfPresent(NoteTemplate.self, forKey: .template) ?? defaults.template
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? defaults.notes
         enhancedNotes = try c.decodeIfPresent(String.self, forKey: .enhancedNotes)
@@ -229,7 +233,7 @@ extension Meeting {
 enum DecoderCoverage {
     static func check() {
         let counts = [
-            ("Meeting", Mirror(reflecting: Meeting()).children.count, 14),
+            ("Meeting", Mirror(reflecting: Meeting()).children.count, 15),
             ("TranscriptSegment", Mirror(reflecting: TranscriptSegment(speaker: .me, start: 0, end: 0, text: "")).children.count, 6),
             ("ChatMessage", Mirror(reflecting: ChatMessage(role: .user, text: "")).children.count, 3),
             ("Voice", Mirror(reflecting: Voice(id: 1)).children.count, 4),

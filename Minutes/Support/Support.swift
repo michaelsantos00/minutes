@@ -78,6 +78,10 @@ struct AppSettings {
         static let legacyAutoStop = "autoStopWhenCallEnds"
         static let hiddenCalendars = "hiddenCalendarIDs"
         static let onlyMeetingEvents = "onlyMeetingEvents"
+        /// Add the summary and action items to Calendar when notes are written.
+        static let addNotesToCalendar = "addNotesToCalendar"
+        /// Identifier of the calendar for new notes events; empty = the default calendar.
+        static let notesCalendar = "notesCalendarID"
     }
 
     static let defaultAnthropicModel = "claude-sonnet-5-5"
@@ -122,6 +126,8 @@ struct AppSettings {
             Key.meetingEnd: MeetingEndAction.ask.rawValue,
             Key.quietMinutes: 5,
             Key.onlyMeetingEvents: false,
+            Key.addNotesToCalendar: false,
+            Key.notesCalendar: "",
         ])
     }
 
@@ -147,6 +153,8 @@ struct AppSettings {
     var autoEnhance: Bool { d.bool(forKey: Key.autoEnhance) }
     var useCalendar: Bool { d.bool(forKey: Key.useCalendar) }
     var onlyMeetingEvents: Bool { d.bool(forKey: Key.onlyMeetingEvents) }
+    var addNotesToCalendar: Bool { d.bool(forKey: Key.addNotesToCalendar) }
+    var notesCalendar: String { d.string(forKey: Key.notesCalendar) ?? "" }
     /// "notify", "auto" or "off"
     var callDetection: String { d.string(forKey: Key.callDetection) ?? "notify" }
     var meetingEnd: MeetingEndAction { MeetingEndAction(rawValue: d.string(forKey: Key.meetingEnd) ?? "") ?? .ask }

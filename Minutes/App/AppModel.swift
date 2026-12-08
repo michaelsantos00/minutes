@@ -17,6 +17,8 @@ final class AppModel {
     let meetingEnd = MeetingEndMonitor()
     let dictation = DictationController()
     var alertMessage: String?
+    /// The alert's title; nil means "Something went wrong".
+    var alertTitle: String?
 
     @ObservationIgnored private var keepLoadedObserver: NSObjectProtocol?
 
@@ -93,6 +95,7 @@ final class AppModel {
             guard settings.autoEnhance, settings.llmConfigured,
                   let meeting = store[id], !meeting.transcript.isEmpty else { return }
             await notes.enhance(id, store: store)
+            await addNotesToCalendarAutomatically(id)
         }
     }
 
@@ -156,7 +159,69 @@ final class AppModel {
     // MARK: Notes
 
     func enhance(_ id: UUID) {
-        Task { await notes.enhance(id, store: store) }
+        Task {
+            await notes.enhance(id, store: store)
+            await addNotesToCalendarAutomatically(id)
+        }
+    }
+
+    // MARK: Calendar
+
+    /// What adding the meeting's summary and action items to Calendar would
+    /// do, to confirm first. Nil, with an alert, when it can't be done.
+    func calendarNotesPlan(_ id: UUID) async -> CalendarService.NotesPlan? {
+        guard let meeting = store[id], CalendarNotes.block(for: meeting) != nil else { return nil }
+        guard await calendar.ensureAccess() else {
+            showAlert("Minutes can't use your calendars",
+                      "Allow Minutes in System Settings › Privacy & Security › Calendars, then try again.")
+            return nil
+        }
+        let plan = calendar.notesPlan(for: meeting)
+        guard plan.eventTitle != nil || plan.newCalendar != nil else {
+            showAlert("No calendar to add to", (plan.blocked.map { $0 + " " } ?? "") + "There's no calendar Minutes can add events to.")
+            return nil
+        }
+        return plan
+    }
+
+    /// Adds the summary and action items to the meeting's event (or the one
+    /// they went to before), or to a new event in the notes calendar.
+    func addNotesToCalendar(_ id: UUID, newEvent: Bool, quietly: Bool = false) {
+        guard let meeting = store[id] else { return }
+        do {
+            let event = try calendar.addNotes(meeting, toNewEvent: newEvent)
+            store.mutate(id) { $0.calendarNotesEventID = event.id }
+            store.saveNow(id)
+            if !quietly {
+                showAlert(newEvent ? "Event created" : "Added to Calendar",
+                          "The summary and action items are in “\(event.title)”.")
+            }
+        } catch {
+            showAlert("Couldn't add the notes to Calendar", error.localizedDescription)
+        }
+    }
+
+    /// With "Add notes to Calendar" on, right after notes are written: into
+    /// the meeting's event if you can change it, otherwise a new event.
+    /// Imported files without a calendar event are left out: their time is
+    /// when they were imported, not when the meeting was.
+    private func addNotesToCalendarAutomatically(_ id: UUID) async {
+        guard AppSettings.current.addNotesToCalendar, notes.errors[id] == nil,
+              let meeting = store[id], CalendarNotes.block(for: meeting) != nil,
+              meeting.calendarEventID != nil || meeting.calendarNotesEventID != nil
+                || meeting.transcript.contains(where: { $0.speaker != .recording }) else { return }
+        guard await calendar.ensureAccess() else {
+            showAlert("Minutes can't use your calendars",
+                      "To add meeting notes to Calendar, allow Minutes in System Settings › Privacy & Security › Calendars, or turn it off in Settings › Calendars.")
+            return
+        }
+        let plan = calendar.notesPlan(for: meeting)
+        addNotesToCalendar(id, newEvent: plan.eventTitle == nil, quietly: true)
+    }
+
+    private func showAlert(_ title: String, _ message: String) {
+        alertTitle = title
+        alertMessage = message
     }
 
     func ask(_ question: String, about id: UUID) {

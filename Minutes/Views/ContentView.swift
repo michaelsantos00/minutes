@@ -36,9 +36,9 @@ struct ContentView: View {
         } message: {
             Text(app.recorder.errorMessage ?? "")
         }
-        .alert("Something went wrong",
+        .alert(app.alertTitle ?? "Something went wrong",
                isPresented: Binding(get: { app.alertMessage != nil },
-                                    set: { if !$0 { app.alertMessage = nil } })) {
+                                    set: { if !$0 { app.alertMessage = nil; app.alertTitle = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(app.alertMessage ?? "")

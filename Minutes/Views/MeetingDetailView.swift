@@ -12,6 +12,7 @@ struct MeetingDetailView: View {
     @State private var tab: DetailTab = .notes
     @State private var showLiveTranscript = true
     @State private var question = ""
+    @State private var calendarPlan: CalendarService.NotesPlan?
 
     private var meeting: Meeting { app.store[meetingID] ?? Meeting(id: meetingID) }
     private var binding: Binding<Meeting> { app.store.binding(for: meetingID) }
@@ -44,6 +45,23 @@ struct MeetingDetailView: View {
             AskBar(question: $question, isBusy: app.notes.answering.contains(meetingID), onSubmit: submitQuestion)
         }
         .toolbar { toolbarContent }
+        .confirmationDialog(calendarPlan?.title ?? "",
+                            isPresented: Binding(get: { calendarPlan != nil }, set: { if !$0 { calendarPlan = nil } }),
+                            titleVisibility: .visible, presenting: calendarPlan) { plan in
+            if plan.eventTitle != nil {
+                Button(plan.updating ? "Update Event" : "Add to Event") {
+                    app.addNotesToCalendar(plan.meetingID, newEvent: false)
+                }
+            }
+            if let calendar = plan.newCalendar {
+                Button(plan.eventTitle == nil ? "Create Event" : "Create a New Event in “\(calendar)” Instead") {
+                    app.addNotesToCalendar(plan.meetingID, newEvent: true)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { plan in
+            Text(plan.message)
+        }
         .onAppear(perform: pickInitialTab)
         .onChange(of: isLive) { _, live in
             if !live { tab = .notes }
@@ -126,6 +144,11 @@ struct MeetingDetailView: View {
             Menu {
                 Button("Copy as Markdown") { app.copyMarkdown(meetingID) }
                 Button("Export Markdown…") { app.exportMarkdown(meetingID) }
+                Button(meeting.calendarNotesEventID == nil ? "Add to Calendar…" : "Update in Calendar…") {
+                    Task { calendarPlan = await app.calendarNotesPlan(meetingID) }
+                }
+                .disabled(isLive || app.notes.enhancing.contains(meetingID) || (meeting.enhancedNotes?.trimmed.isEmpty ?? true))
+                .help("Add the summary and action items to this meeting's calendar event, or to a new event")
                 Divider()
                 Button("Show in Finder") { app.revealInFinder(meetingID) }
                 Divider()
