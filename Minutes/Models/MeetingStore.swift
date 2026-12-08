@@ -137,14 +137,15 @@ final class MeetingStore {
     /// Swaps one recording's lines for `lines`, e.g. once speakers have been
     /// told apart, and saves the voices. Live lines are joined into the first
     /// line of each run, so every stored line of the recording has the id of
-    /// one of its unjoined lines (`replacing`).
-    func replaceLines(in id: UUID, replacing ids: Set<UUID>, with lines: [TranscriptSegment], voices: [Voice]) {
+    /// one of its unjoined lines (`replacing`). While recording, `saveNow:
+    /// false` leaves the save to the usual debounce.
+    func replaceLines(in id: UUID, replacing ids: Set<UUID>, with lines: [TranscriptSegment], voices: [Voice], saveNow save: Bool = true) {
         mutate(id) { meeting in
             meeting.transcript.removeAll { ids.contains($0.id) }
             meeting.transcript = (meeting.transcript + TranscriptMerge.merge(lines)).sorted { $0.start < $1.start }
             meeting.voices = voices
         }
-        saveNow(id)
+        if save { saveNow(id) }
     }
 
     /// Names one voice in one meeting, linked to a known person or not.

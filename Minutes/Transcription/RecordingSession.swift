@@ -46,15 +46,18 @@ final class RecordingSession {
     }
 
     @ObservationIgnored var onFinished: ((FinishedRecording) -> Void)?
-    @ObservationIgnored private var lines: [TranscriptSegment] = []
+    /// This recording's lines; "Me" without the echo of your speakers
+    /// (setting `echoCancellation`).
+    @ObservationIgnored private var echo = EchoTracker(enabled: true)
+    /// The lines still being said, as last heard, for the live preview.
+    @ObservationIgnored private var unfinished: [Speaker: (line: TranscriptSegment, words: [SpokenWord])] = [:]
+    @ObservationIgnored private var onHeadphones = false
     @ObservationIgnored private let micMute = MuteFlag()
     @ObservationIgnored private var remoteAudio: (url: URL, temporary: Bool)?
     @ObservationIgnored private var mic: MicCapture?
     @ObservationIgnored private var system: SystemAudioCapture?
     @ObservationIgnored private var transcribers: [LiveStreamTranscriber] = []
     @ObservationIgnored private var timeOffset: TimeInterval = 0
-    /// Take your speakers out of "Me" (setting `echoCancellation`).
-    @ObservationIgnored private var removeEcho = true
     @ObservationIgnored private weak var store: MeetingStore?
 
     var isRecording: Bool { phase == .recording }
@@ -69,13 +72,14 @@ final class RecordingSession {
         systemWarning = nil
         errorMessage = nil
         volatileText = [:]
-        lines = []
+        unfinished = [:]
         remoteAudio = nil
         lastWordsAt = nil
         phase = .preparing("Getting ready…")
         let settings = AppSettings.current
         timeOffset = store[id]?.duration ?? 0
-        removeEcho = settings.removeEcho
+        echo = EchoTracker(enabled: settings.removeEcho)
+        onHeadphones = AudioRoute.outputIsHeadphones()
 
         do {
             guard await AVAudioApplication.requestRecordPermission() else {
@@ -116,10 +120,11 @@ final class RecordingSession {
             let them = LiveStreamTranscriber(speaker: .them, backend: try await makeBackend(), audioFileURL: themURL)
 
             let offset = timeOffset
-            let handler: LiveStreamTranscriber.ResultHandler = { [weak self] speaker, text, start, end, isFinal in
+            let handler: LiveStreamTranscriber.ResultHandler = { [weak self] speaker, text, start, end, isFinal, words in
+                let words = words.map { SpokenWord(text: $0.text, start: $0.start + offset, end: $0.end + offset) }
                 Task { @MainActor in
                     self?.handle(meetingID: id, speaker: speaker, text: text,
-                                 start: start + offset, end: end + offset, isFinal: isFinal)
+                                 start: start + offset, end: end + offset, isFinal: isFinal, words: words)
                 }
             }
             try await me.start(onResult: handler)
@@ -194,20 +199,16 @@ final class RecordingSession {
         // Let the last result hops land on the main actor.
         try? await Task.sleep(for: .milliseconds(250))
         let total = timeOffset + elapsed
-        // Check "Me" again now that every "Them" line is in: some arrive
-        // after their echo did.
-        var finalLines = lines
-        if removeEcho, let store {
-            let cleaned = EchoFilter.clean(lines)
-            if cleaned != lines {
-                store.replaceLines(in: id, replacing: Set(lines.map(\.id)), with: cleaned, voices: store[id]?.voices ?? [])
-                finalLines = cleaned
-            }
+        // Check "Me" once more now that every "Them" line is in.
+        let before = Set(echo.shown.map(\.id))
+        if echo.finish(), let store {
+            store.replaceLines(in: id, replacing: before, with: echo.shown, voices: store[id]?.voices ?? [])
         }
         let finished = FinishedRecording(meetingID: id, offset: timeOffset,
-                                         lines: finalLines, remoteAudio: remoteAudio?.url,
+                                         lines: echo.shown, remoteAudio: remoteAudio?.url,
                                          remoteAudioIsTemporary: remoteAudio?.temporary ?? false)
-        lines = []
+        echo = EchoTracker(enabled: true)
+        unfinished = [:]
         remoteAudio = nil
         store?.mutate(id) { $0.duration = total }
         store?.saveNow(id)
@@ -240,23 +241,49 @@ final class RecordingSession {
     }
 
     private func handle(meetingID id: UUID, speaker: Speaker, text: String,
-                        start: TimeInterval, end: TimeInterval, isFinal: Bool) {
-        if meetingID == id, phase == .recording, !text.trimmed.isEmpty { lastWordsAt = Date() }
-        if isFinal {
-            if meetingID == id { volatileText[speaker] = nil }
-            guard !text.isEmpty else { return }
-            var segment = TranscriptSegment(speaker: speaker, start: start, end: end, text: text)
-            // Your mic heard the call through your speakers. "Them" lines that
-            // arrive later are checked again when the recording stops.
-            if speaker == .me, removeEcho, meetingID == id {
-                guard let kept = EchoFilter.strip(segment, reference: lines) else { return }
-                segment = kept
-            }
-            if meetingID == id { lines.append(segment) }
-            store?.appendSegment(segment, to: id, notBefore: timeOffset)
-        } else if meetingID == id {
-            volatileText[speaker] = text
+                        start: TimeInterval, end: TimeInterval, isFinal: Bool, words: [SpokenWord]) {
+        let current = meetingID == id
+        if current, phase == .recording, !text.trimmed.isEmpty { lastWordsAt = Date() }
+        // Your mic only hears the call when it plays on speakers.
+        if current, speaker == .me { onHeadphones = AudioRoute.outputIsHeadphones() }
+        let segment = TranscriptSegment(speaker: speaker, start: start, end: end, text: text)
+        guard isFinal else {
+            guard current else { return }
+            unfinished[speaker] = (segment, words)
+            showUnfinished()
+            return
         }
+        if current {
+            unfinished[speaker] = nil
+            showUnfinished()
+        }
+        guard !text.isEmpty else { return }
+        guard current else {
+            store?.appendSegment(segment, to: id, notBefore: timeOffset)
+            return
+        }
+        // Your mic heard the call through your speakers. A "Them" line often
+        // comes in after its echo did, and then takes it out of earlier lines.
+        let before = Set(echo.shown.map(\.id))
+        let added = echo.add(segment, words: words, onHeadphones: speaker == .me && onHeadphones)
+        if added.revised {
+            store?.replaceLines(in: id, replacing: before, with: echo.shown, voices: store?[id]?.voices ?? [], saveNow: false)
+        } else if let line = added.append {
+            store?.appendSegment(line, to: id, notBefore: timeOffset)
+        }
+    }
+
+    /// The live preview: what each side is saying now, "Me" without the
+    /// words that repeat "Them".
+    private func showUnfinished() {
+        volatileText[.them] = unfinished[.them]?.line.text
+        guard let mine = unfinished[.me] else {
+            volatileText[.me] = nil
+            return
+        }
+        let theirs = unfinished[.them]
+        volatileText[.me] = echo.preview(mine.line, words: mine.words, theirs: theirs?.line,
+                                         theirWords: theirs?.words ?? [], onHeadphones: onHeadphones)
     }
 }
 

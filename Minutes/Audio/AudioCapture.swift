@@ -52,6 +52,50 @@ private func deviceUID(_ deviceID: AudioDeviceID) -> String? {
     return value as String
 }
 
+private func uint32Property(_ deviceID: AudioDeviceID, _ selector: AudioObjectPropertySelector,
+                            scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> UInt32? {
+    var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    var value: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    return AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr ? value : nil
+}
+
+private func deviceName(_ deviceID: AudioDeviceID) -> String? {
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioObjectPropertyName,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var name: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &name) == noErr,
+          let value = name?.takeRetainedValue() else { return nil }
+    return value as String
+}
+
+/// Where the Mac's sound is going.
+enum AudioRoute {
+    /// True when the default output is clearly headphones, so the mic can't
+    /// hear the call: headphones in the built-in jack, or a Bluetooth or USB
+    /// device whose name says so. Anything else counts as speakers.
+    static func outputIsHeadphones() -> Bool {
+        guard let device = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice) else { return false }
+        switch uint32Property(device, kAudioDevicePropertyTransportType) {
+        case kAudioDeviceTransportTypeBuiltIn:
+            // 'hdpn': the jack, as opposed to 'ispk', the built-in speakers.
+            return uint32Property(device, kAudioDevicePropertyDataSource, scope: kAudioObjectPropertyScopeOutput) == 0x6864_706E
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeUSB:
+            let name = deviceName(device)?.lowercased() ?? ""
+            return headphoneNames.contains { name.contains($0) }
+        default:
+            return false
+        }
+    }
+
+    /// Names that only headphones have (not "Beats", since there's a Beats speaker).
+    static let headphoneNames = ["airpods", "buds", "headphone", "headset", "earphone", "earbud", "powerbeats",
+                                 "beats studio", "beats solo", "beats fit", "beats flex", "wh-", "wf-", "quietcomfort"]
+}
+
 /// Calls `handler` on `queue` whenever the Mac's default input or output device changes.
 private final class DefaultDeviceListener {
     private var address: AudioObjectPropertyAddress

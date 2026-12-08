@@ -150,13 +150,22 @@ enum Transcription {
     }
 }
 
+/// A word (or piece of one) as the recognizer timed it, in seconds on the
+/// same clock as its result.
+struct SpokenWord: Sendable, Equatable, Codable {
+    var text: String
+    var start: TimeInterval
+    var end: TimeInterval
+}
+
 /// Turns one stream of mono audio into text. `LiveStreamTranscriber` owns
 /// resampling, level metering, the audio file and gap filling; a backend only
 /// recognizes speech.
 protocol SpeechBackend: AnyObject, Sendable {
     /// The audio format `feed` takes.
     var format: AVAudioFormat { get }
-    func start(onResult: @escaping @Sendable (_ text: String, _ start: TimeInterval, _ end: TimeInterval, _ isFinal: Bool) -> Void) async throws
+    /// `words` says when each word was said; empty when the engine doesn't.
+    func start(onResult: @escaping @Sendable (_ text: String, _ start: TimeInterval, _ end: TimeInterval, _ isFinal: Bool, _ words: [SpokenWord]) -> Void) async throws
     /// Called in order, one buffer at a time, from audio threads.
     func feed(_ buffer: AVAudioPCMBuffer)
     /// Stops taking audio and waits for the last words.
@@ -186,7 +195,7 @@ final class AppleSpeechBackend: SpeechBackend, @unchecked Sendable {
         self.continuation = continuation
     }
 
-    func start(onResult: @escaping @Sendable (String, TimeInterval, TimeInterval, Bool) -> Void) async throws {
+    func start(onResult: @escaping @Sendable (String, TimeInterval, TimeInterval, Bool, [SpokenWord]) -> Void) async throws {
         try await analyzer.start(inputSequence: input)
         let transcriber = self.transcriber
         resultsTask = Task.detached {
@@ -195,11 +204,23 @@ final class AppleSpeechBackend: SpeechBackend, @unchecked Sendable {
                     let text = String(result.text.characters).trimmed
                     let start = result.range.start.seconds.finiteOrZero
                     let end = max(start, CMTimeRangeGetEnd(result.range).seconds.finiteOrZero)
-                    onResult(text, start, end, result.isFinal)
+                    onResult(text, start, end, result.isFinal, Self.words(in: result.text))
                 }
             } catch {
                 print("[Minutes] Transcription stopped: \(error)")
             }
+        }
+    }
+
+    /// The timed runs of a result (`.audioTimeRange`), usually one per word.
+    static func words(in text: AttributedString) -> [SpokenWord] {
+        text.runs.compactMap { run in
+            guard let range = run.audioTimeRange else { return nil }
+            let piece = String(text[run.range].characters).trimmed
+            let start = range.start.seconds
+            let end = CMTimeRangeGetEnd(range).seconds
+            guard !piece.isEmpty, start.isFinite, end.isFinite else { return nil }
+            return SpokenWord(text: piece, start: start, end: max(start, end))
         }
     }
 
@@ -227,7 +248,7 @@ final class AppleSpeechBackend: SpeechBackend, @unchecked Sendable {
 /// One live audio stream (your mic, or everyone else) feeding its own
 /// speech backend. `append` is called from audio threads.
 final class LiveStreamTranscriber: @unchecked Sendable {
-    typealias ResultHandler = @Sendable (_ speaker: Speaker, _ text: String, _ start: TimeInterval, _ end: TimeInterval, _ isFinal: Bool) -> Void
+    typealias ResultHandler = @Sendable (_ speaker: Speaker, _ text: String, _ start: TimeInterval, _ end: TimeInterval, _ isFinal: Bool, _ words: [SpokenWord]) -> Void
 
     let speaker: Speaker
     var format: AVAudioFormat { backend.format }
@@ -267,8 +288,8 @@ final class LiveStreamTranscriber: @unchecked Sendable {
 
     func start(onResult: @escaping ResultHandler) async throws {
         let speaker = self.speaker
-        try await backend.start { text, start, end, isFinal in
-            onResult(speaker, text, start, end, isFinal)
+        try await backend.start { text, start, end, isFinal, words in
+            onResult(speaker, text, start, end, isFinal, words)
         }
     }
 

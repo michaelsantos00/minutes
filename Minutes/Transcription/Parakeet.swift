@@ -185,7 +185,7 @@ enum Parakeet {
         let file = try AVAudioFile(forReading: url)
         let resampler = MonoResampler(outputFormat: ParakeetBackend.audioFormat)
         let lines = LineCollector()
-        let segmenter = UtteranceSegmenter(runtime: runtime, live: false) { text, start, end, isFinal in
+        let segmenter = UtteranceSegmenter(runtime: runtime, live: false) { text, start, end, isFinal, _ in
             if isFinal, !text.isEmpty { lines.items.append((text, start, end)) }
         }
         while file.framePosition < file.length {
@@ -234,6 +234,8 @@ final class ParakeetRuntime: @unchecked Sendable {
         /// Seconds from the start of the audio passed in.
         let start: TimeInterval?
         let end: TimeInterval?
+        /// When each word was said, on the same clock.
+        let words: [SpokenWord]
     }
 
     func transcribe(_ samples: [Float]) async throws -> Words {
@@ -243,7 +245,8 @@ final class ParakeetRuntime: @unchecked Sendable {
         var state = TdtDecoderState.make(decoderLayers: decoderLayers)
         let result = try await manager.transcribe(audio, decoderState: &state)
         let timings = result.tokenTimings ?? []
-        return Words(text: result.text.trimmed, start: timings.first?.startTime, end: timings.last?.endTime)
+        let words = buildWordTimings(from: timings).map { SpokenWord(text: $0.word, start: $0.startTime, end: $0.endTime) }
+        return Words(text: result.text.trimmed, start: timings.first?.startTime, end: timings.last?.endTime, words: words)
     }
 }
 
@@ -312,7 +315,7 @@ final class ParakeetBackend: SpeechBackend, @unchecked Sendable {
         (input, continuation) = AsyncStream.makeStream(of: [Float].self, bufferingPolicy: .unbounded)
     }
 
-    func start(onResult: @escaping @Sendable (String, TimeInterval, TimeInterval, Bool) -> Void) async throws {
+    func start(onResult: @escaping @Sendable (String, TimeInterval, TimeInterval, Bool, [SpokenWord]) -> Void) async throws {
         let runtime = self.runtime
         let input = self.input
         worker = Task.detached(priority: .userInitiated) {
@@ -349,7 +352,7 @@ final class ParakeetBackend: SpeechBackend, @unchecked Sendable {
 /// speaking, it re-transcribes the utterance so far about once a second for
 /// the live preview. Used from one task at a time.
 final class UtteranceSegmenter {
-    typealias Emit = (_ text: String, _ start: TimeInterval, _ end: TimeInterval, _ isFinal: Bool) -> Void
+    typealias Emit = (_ text: String, _ start: TimeInterval, _ end: TimeInterval, _ isFinal: Bool, _ words: [SpokenWord]) -> Void
 
     private let runtime: ParakeetRuntime
     private let live: Bool
@@ -417,7 +420,7 @@ final class UtteranceSegmenter {
         if inSpeech, buffer.count >= samples(0.3) {
             await finalize(through: buffer.count, stillSpeaking: false)
         } else if showingPreview {
-            emit("", Double(bufferStart) / rate, Double(bufferStart) / rate, true)
+            emit("", Double(bufferStart) / rate, Double(bufferStart) / rate, true, [])
             showingPreview = false
         }
     }
@@ -426,7 +429,8 @@ final class UtteranceSegmenter {
         let offset = Double(bufferStart) / rate
         guard let words = try? await runtime.transcribe(buffer), !words.text.isEmpty else { return }
         showingPreview = true
-        emit(words.text, offset + (words.start ?? 0), offset + (words.end ?? Double(buffer.count) / rate), false)
+        emit(words.text, offset + (words.start ?? 0), offset + (words.end ?? Double(buffer.count) / rate), false,
+             words.words.map { SpokenWord(text: $0.text, start: $0.start + offset, end: $0.end + offset) })
     }
 
     private func finalize(through end: Int, stillSpeaking: Bool) async {
@@ -441,7 +445,8 @@ final class UtteranceSegmenter {
         let text = words?.text ?? ""
         // An empty final still clears the live preview.
         if !text.isEmpty || showingPreview {
-            emit(text, offset + (words?.start ?? 0), offset + (words?.end ?? Double(end) / rate), true)
+            emit(text, offset + (words?.start ?? 0), offset + (words?.end ?? Double(end) / rate), true,
+                 (words?.words ?? []).map { SpokenWord(text: $0.text, start: $0.start + offset, end: $0.end + offset) })
         }
         showingPreview = false
         drop(end)

@@ -14,6 +14,9 @@ import AppKit
 ///   Minutes --selftest-popular                  (top 10 on Hugging Face)
 ///   Minutes --selftest-echo [them.wav me.wav] [--engine parakeet-ultra]  (echo removal; with two
 ///                                               recordings, a call on speakers where your mic hears them)
+///   Minutes --selftest-echo-call them.caf me.caf [--engine parakeet-ultra] [--cache lines.json]  (a real call on
+///                                               speakers, from its two recordings, replayed as the lines came in;
+///                                               --cache keeps the transcription for the next run)
 ///   Minutes --selftest-dictation-text           (cleanup rules)
 ///   Minutes --selftest-dictation speech.wav [--speech apple|parakeet-ultra] [--style exact|clean|polish] [--long]
 ///   Minutes --selftest-hud out.png              (the floating bar, in a few states)
@@ -69,6 +72,10 @@ enum SelfTest {
         } else if let i = args.firstIndex(of: "--selftest-speakers"), i + 1 < args.count {
             let path = args[i + 1]
             run { try await speakersTest(path, engine: engine, resume: args.contains("--resume")) }
+        } else if let i = args.firstIndex(of: "--selftest-echo-call"), i + 2 < args.count {
+            let them = args[i + 1], me = args[i + 2]
+            let cache = args.firstIndex(of: "--cache").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+            run { try await recordedEchoTest(them: them, me: me, engine: engine, cache: cache) }
         } else if let i = args.firstIndex(of: "--selftest-echo") {
             let paths = Array(args[(i + 1)...].prefix { !$0.hasPrefix("--") })
             run { try await echoTest(paths, engine: engine) }
@@ -134,7 +141,7 @@ enum SelfTest {
         let cafURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("minutes-selftest.caf")
         let transcriber = LiveStreamTranscriber(speaker: .them, backend: backend, audioFileURL: cafURL)
         out("analyzer format: \(transcriber.format)")
-        try await transcriber.start { _, text, start, end, isFinal in
+        try await transcriber.start { _, text, start, end, isFinal, _ in
             if isFinal {
                 out("FINAL [\(String(format: "%.1f", start))-\(String(format: "%.1f", end))] \(text)")
             } else if realtime {
@@ -188,6 +195,19 @@ enum SelfTest {
              line(.me, 100.05, 103.1, "We could try the other vendor instead."), nil),
             ("headphones: no echo", [line(.them, 110, 113, "How was your weekend?")],
              line(.me, 113.5, 115, "Great, thanks for asking."), "Great, thanks for asking."),
+            ("numbers written differently", [line(.them, 120, 124, "So Monday the 11th works, or else the 23rd.")],
+             line(.me, 120.1, 124.1, "so monday the eleventh works or else the twenty third"), nil),
+            ("words joined or shortened", [line(.them, 130, 133, "That's the timeframe they're going to want.")],
+             line(.me, 130.1, 133.1, "That's the time frame they're gonna want."), nil),
+            ("a misheard scrap after the echo",
+             [line(.them, 140, 146, "So the way we built this, they're putting a quote unquote soft hold on one to two.")],
+             line(.me, 140.1, 144, "So the way we built this, they're putting a quote on the earth"), nil),
+            ("a quick yes while they talk", [line(.them, 150, 155, "So we should move the shoot to Tuesday afternoon instead.")],
+             line(.me, 152, 152.4, "Yeah."), "Yeah."),
+            ("a stray word while they talk", [line(.them, 160, 165, "So we should move the shoot to Tuesday afternoon instead.")],
+             line(.me, 162, 162.3, "The"), nil),
+            ("a question while they talk", [line(.them, 170, 175, "So we should move the shoot to Tuesday afternoon instead.")],
+             line(.me, 172, 172.5, "Why?"), "Why?"),
         ]
         var failures: [String] = []
         for c in cases {
@@ -197,6 +217,72 @@ enum SelfTest {
             out("\(ok ? "ok  " : "FAIL") \(c.name): \(got.map { "\"\($0)\"" } ?? "removed")")
             if !ok { failures.append(c.name) }
         }
+
+        // Word timings: your words, a pause, then the echo. Timed by their
+        // share of the line's characters, the echoed words would land seconds
+        // early; the recognizer's own timings put them where they were said.
+        func timed(_ text: String, from start: Double, to end: Double) -> [SpokenWord] {
+            let parts = text.split(separator: " ").map(String.init)
+            let step = (end - start) / Double(parts.count)
+            return parts.enumerated().map { SpokenWord(text: $1, start: start + Double($0) * step, end: start + Double($0 + 1) * step) }
+        }
+        let echoed = "We should ship the new build on Friday."
+        let theirLine = line(.them, 17, 20, echoed)
+        let myLine = line(.me, 10, 20, "Hmm, okay, sure, let me think about it. " + echoed)
+        var clocks: [UUID: WordClock] = [:]
+        clocks[theirLine.id] = WordClock(text: theirLine.text, words: timed(echoed, from: 17, to: 20))
+        clocks[myLine.id] = WordClock(text: myLine.text, words: timed("Hmm, okay, sure, let me think about it.", from: 10, to: 12.5)
+                                      + timed(echoed, from: 17.1, to: 20))
+        let byTimings = EchoFilter.clean([theirLine, myLine], clocks: clocks).first { $0.speaker == .me }?.text
+        let byShare = EchoFilter.clean([theirLine, myLine]).first { $0.speaker == .me }?.text
+        let timingOK = byTimings == "Hmm, okay, sure, let me think about it."
+        out("\(timingOK ? "ok  " : "FAIL") word timings across a pause: \(byTimings.map { "\"\($0)\"" } ?? "removed")"
+            + " (by share of characters: \(byShare.map { "\"\($0)\"" } ?? "removed"))")
+        if !timingOK { failures.append("word timings") }
+
+        // Live: the echo's line arrives before the line it repeats, and goes
+        // once that one comes in.
+        var tracker = EchoTracker(enabled: true)
+        let early = tracker.add(line(.me, 30.05, 33, "the budget review moved to next thursday"), words: [])
+        let late = tracker.add(line(.them, 30, 33.4, "The budget review moved to next Thursday morning."), words: [])
+        let liveOK = early.append != nil && late.revised && !tracker.shown.contains { $0.speaker == .me }
+        out("\(liveOK ? "ok  " : "FAIL") echo that arrives first is taken out when their line comes in")
+        if !liveOK { failures.append("live re-check") }
+
+        // The delay jumps (on a real call the mic stream gained 1.35 s at
+        // minute 11): echo a tenth of a second late, then 1.4 s late. Words
+        // repeated back 1.9 s later, among lines that echo a tenth of a
+        // second late, are yours.
+        let sentences = ["We should ship the new build on Friday morning.",
+                         "The budget review moved to next Thursday afternoon.",
+                         "Marketing wants the final slides before the board meeting.",
+                         "Please send the contract to legal for one more review.",
+                         "The venue confirmed the booth location near the entrance.",
+                         "Executives will answer two questions each during the interview.",
+                         "We need extra hands on deck to manage the crowd.",
+                         "Shipping labels are printed and the boxes leave tomorrow."]
+        var call: [(line: TranscriptSegment, words: [SpokenWord])] = []
+        let place = "Let's meet at the coffee shop on Main Street."
+        call.append((line(.them, 2, 5, place), timed(place, from: 2, to: 5)))
+        let back = "The coffee shop on Main Street?"
+        call.append((line(.me, 5.2, 7, back), timed(back, from: 5.2, to: 7)))
+        for (k, sentence) in sentences.enumerated() {
+            let start = 10 + 8 * Double(k), delay = k < 4 ? 0.1 : 1.4
+            call.append((line(.them, start, start + 3.5, sentence), timed(sentence, from: start, to: start + 3.5)))
+            call.append((line(.me, start + delay, start + 3.5 + delay, sentence.lowercased()),
+                         timed(sentence.lowercased(), from: start + delay, to: start + 3.5 + delay)))
+        }
+        var stepClocks: [UUID: WordClock] = [:]
+        for heard in call { stepClocks[heard.line.id] = WordClock(text: heard.line.text, words: heard.words) }
+        let afterStop = EchoFilter.clean(call.map(\.line), clocks: stepClocks).filter { $0.speaker == .me }.map(\.text)
+        var stepTracker = EchoTracker(enabled: true)
+        for heard in call.sorted(by: { $0.line.end < $1.line.end }) { _ = stepTracker.add(heard.line, words: heard.words) }
+        _ = stepTracker.finish()
+        let tracked = stepTracker.shown.filter { $0.speaker == .me }.map(\.text)
+        let stepOK = afterStop == [back] && tracked == [back]
+        out("\(stepOK ? "ok  " : "FAIL") the delay jumps from 0.1 to 1.4 s: \(afterStop) · live \(tracked)")
+        if !stepOK { failures.append("delay jump") }
+
         guard failures.isEmpty else { throw LLMError.notConfigured("Echo cases failed: \(failures.joined(separator: ", "))") }
         guard paths.count >= 2 else { return }
 
@@ -263,6 +349,126 @@ enum SelfTest {
         }
         guard echoAfter <= 0.15 else { throw LLMError.notConfigured("Echo left in Me") }
         guard kept >= 0.8 else { throw LLMError.notConfigured("Your own words were removed") }
+    }
+
+    /// A real call on speakers, from Minutes' two recordings of it (them-….caf
+    /// and me-….caf). Both go through the live path, and the lines are
+    /// replayed in the order they'd have come in (a line arrives when the
+    /// engine notices the pause after it), to show how much of "Me" was echo,
+    /// what the live transcript showed, and what's left once recording stops.
+    static func recordedEchoTest(them themPath: String, me mePath: String, engine: SpeechEngine, cache: String?) async throws {
+        out("engine: \(engine.name)")
+        struct Heard: Codable {
+            var line: TranscriptSegment
+            var words: [SpokenWord]
+        }
+        final class Lines: @unchecked Sendable {
+            let lock = NSLock()
+            var items: [(line: TranscriptSegment, words: [SpokenWord])] = []
+        }
+        func transcribe(_ path: String, as speaker: Speaker) async throws -> [(line: TranscriptSegment, words: [SpokenWord])] {
+            let backend: any SpeechBackend
+            switch engine {
+            case .apple:
+                let locale = await SpeechModel.locale(preferred: nil)
+                try await SpeechModel.ensureInstalled([SpeechModel.makeTranscriber(locale: locale)])
+                backend = try await AppleSpeechBackend(locale: locale)
+            case .parakeet(let model):
+                backend = ParakeetBackend(runtime: try await Parakeet.runtime(for: model))
+            }
+            let transcriber = LiveStreamTranscriber(speaker: speaker, backend: backend, audioFileURL: nil)
+            let lines = Lines()
+            try await transcriber.start { speaker, text, start, end, isFinal, words in
+                guard isFinal, !text.isEmpty else { return }
+                let line = TranscriptSegment(speaker: speaker, start: start, end: end, text: text)
+                lines.lock.withLock { lines.items.append((line, words)) }
+            }
+            let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+            while file.framePosition < file.length {
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 16_000) else { break }
+                try file.read(into: buffer)
+                if buffer.frameLength == 0 { break }
+                transcriber.append(buffer)
+            }
+            await transcriber.finish()
+            return lines.lock.withLock { lines.items }
+        }
+        let started = Date()
+        let them: [(line: TranscriptSegment, words: [SpokenWord])]
+        let me: [(line: TranscriptSegment, words: [SpokenWord])]
+        if let cache, let data = FileManager.default.contents(atPath: cache),
+           let saved = try? JSONDecoder().decode([Heard].self, from: data) {
+            them = saved.filter { $0.line.speaker == .them }.map { ($0.line, $0.words) }
+            me = saved.filter { $0.line.speaker == .me }.map { ($0.line, $0.words) }
+        } else {
+            them = try await transcribe(themPath, as: .them)
+            me = try await transcribe(mePath, as: .me)
+            if let cache {
+                try JSONEncoder().encode((them + me).map { Heard(line: $0.line, words: $0.words) })
+                    .write(to: URL(fileURLWithPath: cache))
+            }
+        }
+        out("transcribed in \(Int(Date().timeIntervalSince(started))) s: \(them.count) them lines, \(me.count) me lines")
+
+        // How much later "Me" hears a word than "Them" has it, from runs of
+        // three words that match exactly.
+        var lags: [Double] = []
+        var lagsByMinute: [Int: [Double]] = [:]
+        let theirWords = them.map { EchoFilter.words(in: $0.line, clock: WordClock(text: $0.line.text, words: $0.words)) }
+        for m in me {
+            let mine = EchoFilter.words(in: m.line, clock: WordClock(text: m.line.text, words: m.words))
+            guard mine.count >= 3, mine.allSatisfy(\.timed) else { continue }
+            for (k, t) in them.enumerated() where t.line.end >= m.line.start - 3 && t.line.start <= m.line.end + 3 {
+                let theirs = theirWords[k]
+                guard theirs.count >= 3, theirs.allSatisfy(\.timed) else { continue }
+                for i in 0...(mine.count - 3) {
+                    for j in 0...(theirs.count - 3) where (0..<3).allSatisfy({ mine[i + $0].key == theirs[j + $0].key })
+                        && abs(mine[i].time - theirs[j].time) < 3 {
+                        lags.append(mine[i].time - theirs[j].time)
+                        lagsByMinute[Int(mine[i].time / 60), default: []].append(mine[i].time - theirs[j].time)
+                    }
+                }
+            }
+        }
+        lags.sort()
+        if !lags.isEmpty {
+            func at(_ q: Double) -> Double { lags[min(lags.count - 1, Int(q * Double(lags.count)))] }
+            out(String(format: "echo lag over %d matched words: median %.2f s, 5%% %.2f, 25%% %.2f, 75%% %.2f, 95%% %.2f",
+                       lags.count, at(0.5), at(0.05), at(0.25), at(0.75), at(0.95)))
+            out("by minute: " + lagsByMinute.keys.sorted().map { minute in
+                let values = lagsByMinute[minute]!.sorted()
+                return String(format: "%d: %.2f (%d)", minute, values[values.count / 2], values.count)
+            }.joined(separator: " · "))
+        }
+
+        let arrival: TimeInterval = { if case .apple = engine { return 1.0 }; return 0.75 }()
+        var tracker = EchoTracker(enabled: true)
+        var onArrival: [UUID: String] = [:]
+        for event in (them + me).sorted(by: { $0.line.end + arrival < $1.line.end + arrival }) {
+            let added = tracker.add(event.line, words: event.words)
+            if event.line.speaker == .me { onArrival[event.line.id] = added.append?.text ?? "" }
+        }
+        let live = tracker.shown
+        _ = tracker.finish()
+        let final = tracker.shown
+        let byShare = EchoFilter.clean(tracker.heard)
+
+        func wordCount(_ text: String) -> Int { text.split(whereSeparator: \.isWhitespace).count }
+        func mine(_ lines: [TranscriptSegment]) -> Int { lines.filter { $0.speaker == .me }.reduce(0) { $0 + wordCount($1.text) } }
+        out("me words: heard \(mine(me.map(\.line))) · shown on arrival \(onArrival.values.reduce(0) { $0 + wordCount($1) })"
+            + " · live, after re-checks \(mine(live)) · after stop \(mine(final))"
+            + " · after stop, timed by share of characters \(mine(byShare))")
+        for m in (them + me).sorted(by: { $0.line.start < $1.line.start }) {
+            guard m.line.speaker == .me else {
+                out("[\(String(format: "%6.1f", m.line.start))]  them: \(m.line.text)")
+                continue
+            }
+            let kept = final.first { $0.id == m.line.id }?.text ?? "—"
+            let share = byShare.first { $0.id == m.line.id }?.text ?? "—"
+            out("[\(String(format: "%6.1f", m.line.start))] heard: \(m.line.text)")
+            if kept != m.line.text { out("         kept: \(kept)") }
+            if share != kept { out("     by share: \(share)") }
+        }
     }
 
     /// A file's audio as mono samples at `rate`.
