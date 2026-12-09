@@ -488,14 +488,30 @@ enum IntegrationRunner {
         if !header.isEmpty {
             request.setValue(integration.secret, forHTTPHeaderField: header)
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        // No cookies or cache, and no redirects: a redirect would carry the
+        // meeting (and the header) to an address the user didn't choose.
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request, delegate: NoRedirects())
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let reply = excerpt(String(decoding: data, as: UTF8.self))
+        if (300..<400).contains(status) {
+            let location = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Location")
+            let target = location.flatMap { URL(string: $0, relativeTo: request.url)?.absoluteString } ?? "another address"
+            return Outcome(ok: false, detail: "The server redirected to \(target). Minutes doesn't follow redirects for webhooks; use the final address instead.")
+        }
         guard (200..<300).contains(status) else {
             let reason = HTTPURLResponse.localizedString(forStatusCode: status)
             return Outcome(ok: false, detail: "The server answered \(status) (\(reason))" + (reply.isEmpty ? "." : ": \(reply)"))
         }
         return Outcome(ok: true, detail: reply)
+    }
+
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            nil
+        }
     }
 
     static var appVersion: String {
@@ -571,44 +587,66 @@ enum IntegrationRunner {
     }
 
     /// Runs a program with stdin from a file and its output in files (so a
-    /// big meeting or a chatty program can't fill a pipe and stall).
+    /// big meeting or a chatty program can't fill a pipe and stall). It gets
+    /// its own process group, so on timeout everything it started is stopped
+    /// too: SIGTERM, then SIGKILL 5 seconds later. None of Minutes' open files
+    /// are passed on.
     static func run(_ executable: URL, _ arguments: [String], in directory: URL, stdin: URL? = nil,
                     environment extra: [String: String] = [:], timeout: TimeInterval = processTimeout) async throws -> ProcessResult {
         let scratch = try workFolder()
         defer { try? FileManager.default.removeItem(at: scratch) }
         let out = scratch.appendingPathComponent("stdout"), err = scratch.appendingPathComponent("stderr")
-        FileManager.default.createFile(atPath: out.path, contents: nil)
-        FileManager.default.createFile(atPath: err.path, contents: nil)
 
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.currentDirectoryURL = directory
-        process.environment = ProcessInfo.processInfo.environment.merging(extra) { $1 }
-        process.standardInput = try stdin.map { try FileHandle(forReadingFrom: $0) } ?? FileHandle.nullDevice
-        let outHandle = try FileHandle(forWritingTo: out), errHandle = try FileHandle(forWritingTo: err)
-        process.standardOutput = outHandle
-        process.standardError = errHandle
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, 0, stdin?.path ?? "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_addopen(&actions, 1, out.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        posix_spawn_file_actions_addopen(&actions, 2, err.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        posix_spawn_file_actions_addchdir_np(&actions, directory.path)
+
+        var attributes: posix_spawnattr_t?
+        posix_spawnattr_init(&attributes)
+        defer { posix_spawnattr_destroy(&attributes) }
+        var allSignals = sigset_t(), noSignals = sigset_t()
+        sigfillset(&allSignals)
+        sigemptyset(&noSignals)
+        posix_spawnattr_setsigdefault(&attributes, &allSignals)
+        posix_spawnattr_setsigmask(&attributes, &noSignals)
+        posix_spawnattr_setpgroup(&attributes, 0)
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT))
+
+        let argv = ([executable.path] + arguments).map { strdup($0) } + [nil]
+        let env = ProcessInfo.processInfo.environment.merging(extra) { $1 }
+        let envp = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer {
+            argv.forEach { free($0) }
+            envp.forEach { free($0) }
+        }
+        var pid: pid_t = 0
+        let started = posix_spawn(&pid, executable.path, &actions, &attributes, argv, envp)
+        guard started == 0 else {
+            throw Failure("Couldn't start \(executable.lastPathComponent): \(String(cString: strerror(started)))")
+        }
 
         let timedOut = TimeoutFlag()
-        let status: Int32 = try await withCheckedThrowingContinuation { continuation in
-            process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
-            do {
-                try process.run()
-            } catch {
-                process.terminationHandler = nil
-                continuation.resume(throwing: error)
-                return
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                if process.isRunning {
-                    timedOut.set()
-                    process.terminate()
-                }
+        let group = pid
+        let stopper = DispatchWorkItem {
+            timedOut.set()
+            kill(-group, SIGTERM)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { kill(-group, SIGKILL) }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: stopper)
+        let status: Int32 = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                var raw: Int32 = 0
+                while waitpid(group, &raw, 0) == -1 && errno == EINTR {}
+                stopper.cancel()
+                // Exited: its code; killed by a signal: 128 + the signal.
+                let signal = raw & 0x7f
+                continuation.resume(returning: signal == 0 ? (raw >> 8) & 0xff : 128 + signal)
             }
         }
-        try? outHandle.close()
-        try? errHandle.close()
         let stdoutText = (try? String(contentsOf: out, encoding: .utf8)) ?? ""
         var stderrText = (try? String(contentsOf: err, encoding: .utf8)) ?? ""
         if timedOut.isSet {

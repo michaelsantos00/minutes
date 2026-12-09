@@ -306,6 +306,11 @@ enum SelfTest {
         server.nextStatus = refused
         let denied = await IntegrationRunner.send(meeting, folder: nil, via: hook, trigger: .test)
         try check(!denied.ok && denied.detail.contains("401"), "webhook error: \(denied.detail)")
+        server.nextStatus = LocalHTTPServer.Status(code: 302)
+        let before = server.requests.count
+        let redirected = await IntegrationRunner.send(meeting, folder: nil, via: hook, trigger: .test)
+        try check(!redirected.ok && redirected.detail.contains("redirect") && server.requests.count == before + 1,
+                  "a redirect isn't followed: \(redirected.detail)")
 
         // Commands: stdin, environment, output, failure.
         let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("minutes-integrations-\(UUID().uuidString)")
@@ -329,6 +334,12 @@ enum SelfTest {
         let started = Date()
         let slow = try await IntegrationRunner.run(URL(fileURLWithPath: "/bin/sleep"), ["30"], in: folder, timeout: 1)
         try check(slow.status != 0 && Date().timeIntervalSince(started) < 10, "a command that runs too long is stopped: \(slow.stderr)")
+        // ...with whatever it started.
+        _ = try await IntegrationRunner.run(URL(fileURLWithPath: "/bin/zsh"), ["-c", "sleep 300 & echo $! > child.pid; wait"],
+                                            in: folder, timeout: 1)
+        try await Task.sleep(for: .milliseconds(300))
+        let childPID = Int32((try? String(contentsOf: folder.appendingPathComponent("child.pid"), encoding: .utf8))?.trimmed ?? "") ?? 0
+        try check(childPID > 0 && kill(childPID, 0) != 0, "a stopped command's children are stopped too (pid \(childPID))")
 
         // Shortcuts: the list, and a missing shortcut.
         let names = await IntegrationRunner.shortcutNames()
@@ -406,7 +417,8 @@ enum SelfTest {
         try save(old, modified: old.createdAt)
         try save(recent, modified: recent.createdAt.addingTimeInterval(3600))
         try save(secret, modified: secret.createdAt)
-        try save(live, modified: Date())
+        let liveSaved = Date()
+        try save(live, modified: liveSaved)
         // The app is "recording" the live one (our own pid stands in for the app's).
         AgentStatus(recording: live.id).write(paths)
 
@@ -458,6 +470,12 @@ enum SelfTest {
         try check(badDate.error && badDate.text.contains("ISO 8601"), "a date it can't read is explained")
         let lastWeek = try call("list_meetings", ["since": "7d"])
         try check((lastWeek.body["meetings"] as? [Any])?.count == 2, "since 7d")
+        let dayOnly = DateFormatter()
+        dayOnly.dateFormat = "yyyy-MM-dd"
+        let untilDay = try call("list_meetings", ["until": dayOnly.string(from: recent.createdAt)])
+        let untilTitles = (untilDay.body["meetings"] as? [[String: Any]] ?? []).compactMap { $0["title"] as? String }
+        try check(untilTitles == ["Pricing sync", "Budget review"], "until a day includes that whole day: \(untilTitles)")
+        try check(all.body["notice"] as? String == MeetingPayload.notice, "list_meetings carries the notice")
 
         let meeting = try call("get_meeting", ["id": old.id.uuidString])
         try check(!meeting.error && meeting.text.contains("# Budget review") && meeting.text.contains("The budget for Q3 is tight.")
@@ -505,6 +523,10 @@ enum SelfTest {
         try check((first.body["meetings"] as? [[String: Any]])?.first?["notes"] as? String != nil, "detail=notes adds the notes")
         try check(titles(try call("get_new_meetings")).isEmpty, "asking again: nothing new")
         try save(recent, modified: Date())
+        try check(titles(try call("get_new_meetings", ["peek": true])).isEmpty,
+                  "a save that changes nothing agents see (its readable files, its send log) isn't an update")
+        recent.enhancedNotes = (recent.enhancedNotes ?? "") + "\n- [ ] Sam: check the competitors' prices"
+        try save(recent, modified: Date())
         let peeked = try call("get_new_meetings", ["peek": true])
         try check(titles(peeked) == ["Pricing sync"] && (peeked.body["meetings"] as? [[String: Any]])?.first?["change"] as? String == "updated",
                   "a changed meeting comes back as updated (peek)")
@@ -513,6 +535,13 @@ enum SelfTest {
         let mine = try call("get_new_meetings", ["since": AgentLibrary.iso(Date().addingTimeInterval(-60 * day))])
         try check(titles(mine) == ["Budget review", "Pricing sync"] && mine.body["remembered"] as? Bool == false,
                   "since: the agent keeps track itself, oldest change first: \(titles(mine))")
+        let cursorDate = AgentLibrary.date(mine.body["cursor"] as? String)
+        try check(cursorDate != nil && cursorDate! < liveSaved,
+                  "the cursor stays before the meeting still recording: \(mine.body["cursor"] ?? "")")
+        let pageOne = try call("get_new_meetings", ["since": AgentLibrary.iso(Date().addingTimeInterval(-60 * day)), "limit": 1])
+        let pageTwo = try call("get_new_meetings", ["since": pageOne.body["cursor"] as? String ?? "", "limit": 1])
+        try check(titles(pageOne) == ["Budget review"] && pageOne.body["more"] as? Bool == true && titles(pageTwo) == ["Pricing sync"],
+                  "since with more: the cursor picks up after the last one given: \(titles(pageOne)) then \(titles(pageTwo))")
         // The recording ends: it turns up.
         AgentStatus(recording: nil).write(paths)
         try save(live, modified: Date())
@@ -537,6 +566,9 @@ enum SelfTest {
         badMeta["io.modelcontextprotocol/protocolVersion"] = "1900-01-01"
         let unsupported = try client.request("tools/list", ["_meta": badMeta])
         try check((unsupported["error"] as? [String: Any])?["code"] as? Int == -32022, "an unsupported version: -32022")
+        let discoverAnyway = try client.request("server/discover", ["_meta": badMeta])
+        try check(((discoverAnyway["result"] as? [String: Any])?["supportedVersions"] as? [String]) == MCPServer.modernVersions,
+                  "server/discover answers whatever version is asked, to say which there are")
         let missing = try client.request("nope/nothing", [:])
         try check((missing["error"] as? [String: Any])?["code"] as? Int == -32601, "unknown method: -32601")
         let unknownTool = try client.request("tools/call", ["name": "delete_everything", "arguments": [:]])
@@ -554,6 +586,16 @@ enum SelfTest {
         try check(blocked.error && blocked.text.contains("blocked"), "a blocked agent gets nothing")
         let other = try call("list_meetings", meta: modernMeta)
         try check(!other.error, "other agents still can")
+        // A ledger it can't read: nothing shared, and the file left alone.
+        let goodLedger = try Data(contentsOf: paths.ledger)
+        try Data("{ broken".utf8).write(to: paths.ledger)
+        let unreadable = try call("list_meetings", meta: modernMeta)
+        try check(unreadable.error && unreadable.text.contains("Agents.json")
+                  && (try Data(contentsOf: paths.ledger)) == Data("{ broken".utf8), "an unreadable Agents.json: nothing shared, left as it was")
+        try goodLedger.write(to: paths.ledger)
+        let mode = PrivateFile.mode(of: paths.ledger)
+        _ = try call("list_meetings", meta: modernMeta)
+        try check(PrivateFile.mode(of: paths.ledger) == 0o600, "Agents.json is private (was \(String(mode ?? 0, radix: 8)))")
 
         // Access off: nothing at all.
         let off = try MCPTestClient(folder: root, environment: ["MINUTES_MCP_TEST_ACCESS": "0"])
@@ -1870,7 +1912,8 @@ final class LocalHTTPServer: @unchecked Sendable {
                 if buffer.count >= headerBytes + length {
                     lock.withLock { received.append(text) }
                     let code = nextStatus.code
-                    let response = "HTTP/1.1 \(code) \(code == 200 ? "OK" : "Error")\r\nContent-Type: application/json\r\nContent-Length: \(reply.utf8.count)\r\nConnection: close\r\n\r\n\(reply)"
+                    let location = (300..<400).contains(code) ? "Location: /elsewhere\r\n" : ""
+                    let response = "HTTP/1.1 \(code) \(code == 200 ? "OK" : "Error")\r\n\(location)Content-Type: application/json\r\nContent-Length: \(reply.utf8.count)\r\nConnection: close\r\n\r\n\(reply)"
                     connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
                     return
                 }

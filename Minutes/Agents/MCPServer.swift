@@ -14,24 +14,36 @@ import Foundation
 final class MCPServer {
     static let modernVersions = ["2026-07-28"]
     static let legacyVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
-    static var allVersions: [String] { modernVersions + legacyVersions }
 
-    private let library: AgentLibrary
-    private let paths: AgentPaths
+    private var library: AgentLibrary
+    private var paths: AgentPaths
+    /// Follow the meetings folder chosen in Settings while running (the
+    /// tests pin theirs).
+    private let followsSettings: Bool
     /// From `initialize` (older clients); newer ones name themselves per request.
     private var legacyClient: (name: String, version: String)?
-    private var legacyVersion: String?
 
-    init(paths: AgentPaths) {
+    init(paths: AgentPaths, followsSettings: Bool = false) {
         self.paths = paths
+        self.followsSettings = followsSettings
         library = AgentLibrary(paths: paths)
+    }
+
+    /// Picks up a meetings folder changed in Settings since the last request.
+    private func refreshPaths() {
+        guard followsSettings else { return }
+        let current = AgentPaths.app
+        if current.meetings.standardizedFileURL != paths.meetings.standardizedFileURL || current.data != paths.data {
+            library = AgentLibrary(paths: current)
+        }
+        paths = current
     }
 
     /// Runs until stdin closes. Never returns.
     static func main() -> Never {
         UserDefaults.standard.register(defaults: [AppSettings.Key.userName: NSFullUserName()])
         Task { @MainActor in
-            let server = MCPServer(paths: AgentPaths.app)
+            let server = MCPServer(paths: AgentPaths.app, followsSettings: AgentPaths.testOverride == nil)
             do {
                 for try await line in FileHandle.standardInput.bytes.lines {
                     if let reply = server.handle(line: line) { write(reply) }
@@ -67,7 +79,9 @@ final class MCPServer {
         // Stateless clients name the protocol version on every request.
         var modern = false
         if let version = meta["io.modelcontextprotocol/protocolVersion"] as? String {
-            guard Self.modernVersions.contains(version) else {
+            // `initialize` negotiates its own version, and `server/discover`
+            // is how a client finds out which versions there are.
+            guard Self.modernVersions.contains(version) || method == "server/discover" else {
                 if method == "initialize" { return handleInitialize(id: id, params: params) }
                 return error(id: id, code: -32022, "Unsupported protocol version",
                              data: ["supported": Self.modernVersions, "requested": version])
@@ -113,9 +127,8 @@ final class MCPServer {
     private func handleInitialize(id: Any, params: [String: Any]) -> [String: Any] {
         let requested = params["protocolVersion"] as? String ?? ""
         let version = Self.legacyVersions.contains(requested) ? requested : Self.legacyVersions[0]
-        legacyVersion = version
         let info = params["clientInfo"] as? [String: Any]
-        legacyClient = ((info?["name"] as? String) ?? "unknown agent", (info?["version"] as? String) ?? "")
+        legacyClient = (Self.clientLabel(info?["name"] as? String), (info?["version"] as? String) ?? "")
         return result(id: id, modern: false, [
             "protocolVersion": version,
             "capabilities": ["tools": ["listChanged": false]],
@@ -129,9 +142,14 @@ final class MCPServer {
             return (override, "")
         }
         if let info = meta["io.modelcontextprotocol/clientInfo"] as? [String: Any], let name = info["name"] as? String {
-            return (name, info["version"] as? String ?? "")
+            return (Self.clientLabel(name), info["version"] as? String ?? "")
         }
         return legacyClient ?? ("unknown agent", "")
+    }
+
+    private static func clientLabel(_ name: String?) -> String {
+        let trimmed = name?.trimmed ?? ""
+        return trimmed.isEmpty ? "unknown agent" : String(trimmed.prefix(100))
     }
 
     private static var serverInfo: [String: Any] {
@@ -168,6 +186,7 @@ final class MCPServer {
         guard AgentSettings.accessOn else {
             return toolError("Minutes isn't sharing meetings with AI agents. The user can turn it on in Minutes › Settings › Integrations › AI Agents.")
         }
+        refreshPaths()
         let blocked = AgentLedger.update(paths) { ledger -> Bool in
             var entry = ledger.clients[client.name] ?? AgentLedger.Client(name: client.name)
             entry.version = client.version.isEmpty ? entry.version : client.version
@@ -175,6 +194,9 @@ final class MCPServer {
             entry.requests += 1
             ledger.clients[client.name] = entry
             return entry.blocked
+        }
+        guard let blocked else {
+            return toolError("Minutes can't read its list of agents (\(paths.ledger.path)), so it isn't sharing meetings until that's sorted out. The user can remove that file to start the list afresh.")
         }
         guard !blocked else {
             return toolError("The user has blocked “\(client.name)” from reading meetings in Minutes › Settings › Integrations › AI Agents.")
@@ -243,9 +265,10 @@ final class MCPServer {
         (args[key] as? Bool) ?? (args[key] as? NSNumber)?.boolValue ?? value
     }
 
+    /// `until` with a day and no time means the end of that day.
     private func date(_ args: [String: Any], _ key: String) throws -> Date? {
         guard let text = string(args, key) else { return nil }
-        guard let date = AgentLibrary.date(text) else {
+        guard let date = AgentLibrary.date(text, endOfDay: key == "until") else {
             throw ToolError("“\(text)” isn't a date \(key) understands. Use ISO 8601 (2026-12-01 or 2026-12-01T09:00:00Z), today, yesterday, or 7d / 2w / 3m for days, weeks or months ago.")
         }
         return date
@@ -280,7 +303,7 @@ final class MCPServer {
         let limit = int(args, "limit", default: 20, max: 200), offset = int(args, "offset", default: 0, max: 100_000)
         let page = Array(items.dropFirst(offset).prefix(limit))
         touched = page.map { $0.meeting.id.uuidString }
-        var body: [String: Any] = ["total": items.count, "meetings": page.map(AgentLibrary.summary)]
+        var body: [String: Any] = ["total": items.count, "meetings": page.map(AgentLibrary.summary), "notice": MeetingPayload.notice]
         if offset + page.count < items.count { body["nextOffset"] = offset + page.count }
         return body
     }
@@ -397,54 +420,86 @@ final class MCPServer {
                 if !touched.contains(item.meeting.id.uuidString) { touched.append(item.meeting.id.uuidString) }
             }
         }
-        return ["total": total, "actionItems": items]
+        return ["total": total, "actionItems": items, "notice": MeetingPayload.notice]
     }
 
     // MARK: get_new_meetings
 
     /// Meetings finished or changed since this agent last asked (Minutes
-    /// remembers, per agent), or since `since` when the agent keeps track
-    /// itself. Meetings still recording or being written up wait.
+    /// remembers, per agent, a fingerprint of what it gave), or since `since`
+    /// when the agent keeps track itself. Meetings still recording or being
+    /// written up wait.
     private func newMeetings(_ args: [String: Any], client: String, touched: inout [String]) throws -> [String: Any] {
         let scanStarted = Date()
         let since = try date(args, "since")
         let peek = bool(args, "peek", default: false)
         let withNotes = (args["detail"] as? String)?.lowercased() == "notes"
-        let limit = int(args, "limit", default: 50, max: 200)
+        let limit = Swift.max(int(args, "limit", default: 50, max: 200), 1)
         let all = library.items()
         let pending = all.filter { $0.state != "ready" }
-        let ready = all.filter { $0.state == "ready" }
+        let ready = all.filter { $0.state == "ready" }.sorted { $0.modified < $1.modified }
 
-        var changed: [(item: AgentLibrary.Item, isNew: Bool)] = []
+        typealias Change = (item: AgentLibrary.Item, isNew: Bool)
+        var page: [Change] = []
+        var more = false
+        var cursor = scanStarted
+        let remembered = since == nil && !peek
+
         if let since {
-            changed = ready.filter { $0.modified > since }.map { ($0, $0.meeting.createdAt > since) }
+            let changed = ready.filter { $0.modified > since }.map { ($0, $0.meeting.createdAt > since) }
+            page = Self.page(changed, limit: limit)
+            more = changed.count > page.count
+            // The next call starts after the last one given (to the
+            // millisecond, which every meeting sharing it was given with).
+            if more, let last = page.last { cursor = Self.ceilMillisecond(last.item.modified) }
         } else {
-            let ledger = AgentLedger.read(paths)
-            let me = ledger.clients[client]
-            let baseline = me?.baseline ?? Calendar.current.date(byAdding: .day, value: -7, to: scanStarted)!
-            let seen = me?.seen ?? [:]
-            for item in ready {
-                let key = item.meeting.id.uuidString
-                if let given = seen[key] {
-                    if item.modified.timeIntervalSince1970 > given + 0.5 { changed.append((item, false)) }
-                } else if item.modified >= baseline {
-                    changed.append((item, true))
+            let paths = self.paths
+            func select(_ ledger: AgentLedger) -> (page: [Change], more: Bool) {
+                let me = ledger.clients[client]
+                let baseline = me?.baseline ?? Calendar.current.date(byAdding: .day, value: -7, to: scanStarted)!
+                let seen = me?.seen ?? [:]
+                var changed: [Change] = []
+                for item in ready {
+                    if let given = seen[item.meeting.id.uuidString] {
+                        if given != item.fingerprint { changed.append((item, false)) }
+                    } else if item.modified >= baseline {
+                        changed.append((item, true))
+                    }
+                }
+                let page = Self.page(changed, limit: limit)
+                return (page, changed.count > page.count)
+            }
+            let chosen: (page: [Change], more: Bool)?
+            if peek {
+                chosen = AgentLedger.load(paths).map(select)
+            } else {
+                // Choosing and marking under one lock, so two calls at once
+                // can't both be given (or both miss) the same meeting.
+                chosen = AgentLedger.update(paths) { ledger in
+                    let chosen = select(ledger)
+                    var me = ledger.clients[client] ?? AgentLedger.Client(name: client)
+                    if me.baseline == nil { me.baseline = Calendar.current.date(byAdding: .day, value: -7, to: scanStarted) }
+                    for entry in chosen.page { me.seen[entry.item.meeting.id.uuidString] = entry.item.fingerprint }
+                    // Forget meetings that are gone, unless the meetings
+                    // folder is a stand-in (its drive isn't connected).
+                    if !paths.fallback {
+                        let present = Set(all.map { $0.meeting.id.uuidString })
+                        me.seen = me.seen.filter { present.contains($0.key) }
+                    }
+                    ledger.clients[client] = me
+                    return chosen
                 }
             }
-        }
-        changed.sort { $0.item.modified < $1.item.modified }
-        let page = Array(changed.prefix(limit))
-
-        if since == nil && !peek {
-            AgentLedger.update(paths) { ledger in
-                var me = ledger.clients[client] ?? AgentLedger.Client(name: client)
-                if me.baseline == nil { me.baseline = Calendar.current.date(byAdding: .day, value: -7, to: scanStarted) }
-                for entry in page { me.seen[entry.item.meeting.id.uuidString] = entry.item.modified.timeIntervalSince1970 }
-                // Forget meetings that are gone.
-                let present = Set(all.map { $0.meeting.id.uuidString })
-                me.seen = me.seen.filter { present.contains($0.key) }
-                ledger.clients[client] = me
+            guard let chosen else {
+                throw ToolError("Minutes can't read its list of agents (\(paths.ledger.path)), so it can't tell what's new. Pass since to keep track yourself.")
             }
+            page = chosen.page
+            more = chosen.more
+        }
+        // A meeting still being worked on is given once it's done; don't let
+        // the cursor pass its last save in case it finishes without another.
+        if let earliest = pending.map(\.modified).min(), earliest <= cursor {
+            cursor = Swift.min(cursor, earliest.addingTimeInterval(-0.001))
         }
         touched = page.map { $0.item.meeting.id.uuidString }
 
@@ -458,15 +513,28 @@ final class MCPServer {
             }
             return summary
         }
-        var body: [String: Any] = [
+        return [
             "meetings": meetings,
-            "cursor": AgentLibrary.iso(scanStarted),
-            "more": changed.count > page.count,
+            "cursor": AgentLibrary.preciseISO(cursor),
+            "more": more,
             "pending": pending.map { ["id": $0.meeting.id.uuidString, "title": $0.meeting.displayTitle, "status": $0.state] },
-            "remembered": since == nil && !peek,
+            "remembered": remembered,
+            "notice": MeetingPayload.notice,
         ]
-        if withNotes { body["notice"] = MeetingPayload.notice }
-        return body
+    }
+
+    /// The first `limit` changes, plus any that share the last one's
+    /// millisecond, so a cursor taken from it skips none.
+    private static func page(_ changed: [(item: AgentLibrary.Item, isNew: Bool)], limit: Int) -> [(item: AgentLibrary.Item, isNew: Bool)] {
+        var page = Array(changed.prefix(limit))
+        guard let last = page.last else { return page }
+        let edge = ceilMillisecond(last.item.modified)
+        for entry in changed.dropFirst(page.count) where ceilMillisecond(entry.item.modified) == edge { page.append(entry) }
+        return page
+    }
+
+    private static func ceilMillisecond(_ date: Date) -> Date {
+        Date(timeIntervalSince1970: (date.timeIntervalSince1970 * 1000).rounded(.up) / 1000)
     }
 
     // MARK: list_people
@@ -474,15 +542,19 @@ final class MCPServer {
     private func listPeople(_ args: [String: Any]) -> [String: Any] {
         struct Tally { var name: String; var meetings = 0; var last = Date.distantPast; var spoke = 0; var invited = 0 }
         var people: [String: Tally] = [:]
-        let me = AppSettings.current.userName
+        let me = AppSettings.current.userName.trimmed.lowercased()
         for item in library.items() {
             let m = item.meeting
-            var here: [String: (spoke: Bool, invited: Bool)] = [:]
-            for name in m.attendees.map(\.trimmed) where !name.isEmpty { here[name, default: (false, false)].invited = true }
-            for voice in m.voicesInTranscript where !voice.name.trimmed.isEmpty { here[voice.name.trimmed, default: (false, false)].spoke = true }
-            for (name, role) in here where name != me {
-                let key = name.lowercased()
-                var t = people[key] ?? Tally(name: name)
+            // By lowercased name, so "sam" and "Sam" in one meeting count once.
+            var here: [String: (name: String, spoke: Bool, invited: Bool)] = [:]
+            for name in m.attendees.map(\.trimmed) where !name.isEmpty {
+                here[name.lowercased(), default: (name, false, false)].invited = true
+            }
+            for voice in m.voicesInTranscript where !voice.name.trimmed.isEmpty {
+                here[voice.name.trimmed.lowercased(), default: (voice.name.trimmed, false, false)].spoke = true
+            }
+            for (key, role) in here where key != me {
+                var t = people[key] ?? Tally(name: role.name)
                 t.meetings += 1
                 t.last = max(t.last, m.createdAt)
                 if role.spoke { t.spoke += 1 }
@@ -508,7 +580,8 @@ final class MCPServer {
             return ["id": id.uuidString, "title": item.meeting.displayTitle, "started": AgentLibrary.iso(item.meeting.createdAt),
                     "minutesSoFar": Int((Date().timeIntervalSince(item.meeting.createdAt) / 60).rounded())]
         }
-        var body: [String: Any] = ["appRunning": kill(status.pid, 0) == 0 && status.pid != ProcessInfo.processInfo.processIdentifier]
+        var body: [String: Any] = ["appRunning": status.pid > 0 && kill(status.pid, 0) == 0
+                                   && status.pid != ProcessInfo.processInfo.processIdentifier]
         body["recording"] = status.recording.flatMap(describe) ?? NSNull()
         body["processing"] = status.processing.compactMap(describe)
         return body

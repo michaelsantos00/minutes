@@ -118,11 +118,14 @@ enum AgentSetup {
         guard fm.fileExists(atPath: url.deletingLastPathComponent().path) else {
             throw Failure("The app doesn't seem to be installed (there's no \(url.deletingLastPathComponent().path)).")
         }
-        let backup = url.appendingPathExtension("before-minutes")
-        if fm.fileExists(atPath: url.path), !fm.fileExists(atPath: backup.path) {
-            try? fm.copyItem(at: url, to: backup)
+        // Configs can hold other servers' keys: the backup is private, and
+        // the config keeps its own permissions (private when new).
+        let target = url.resolvingSymlinksInPath()
+        let backup = target.appendingPathExtension("before-minutes")
+        if fm.fileExists(atPath: target.path), !fm.fileExists(atPath: backup.path), let original = try? Data(contentsOf: target) {
+            try? PrivateFile.write(original, to: backup)
         }
         let data = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        try data.write(to: url, options: .atomic)
+        try PrivateFile.write(data, to: target, mode: PrivateFile.mode(of: target) ?? 0o600)
     }
 }

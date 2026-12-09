@@ -36,7 +36,8 @@ struct SendSettingsView: View {
     @State private var secretOwner: UUID?
     @State private var shortcuts: [String] = []
     @State private var testResult: IntegrationRunner.Outcome?
-    @State private var testing = false
+    /// The integration a test is running for: its result only shows for it.
+    @State private var testingID: UUID?
     @State private var confirmRemove = false
 
     private var store: IntegrationStore { app.integrations }
@@ -171,10 +172,10 @@ struct SendSettingsView: View {
         Section {
             HStack(spacing: 10) {
                 Button("Send Test", action: test)
-                    .disabled(testing || !current.isReady)
+                    .disabled(testingID == current.id || !current.isReady)
                 Button("Copy Example") { copyExample(current) }
                     .help("Copies what a meeting looks like when it's sent, with made-up content")
-                if testing { ProgressView().controlSize(.small) }
+                if testingID == current.id { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Remove…", role: .destructive) { confirmRemove = true }
             }
@@ -225,14 +226,16 @@ struct SendSettingsView: View {
 
     private func test() {
         guard let item = selected else { return }
-        testing = true
+        testingID = item.id
         testResult = nil
         Task {
             var content = item.content
             if !MeetingPayload.hasContent(MeetingPayload.sample, content) { content.notes = true }
-            testResult = await IntegrationRunner.send(MeetingPayload.sample, folder: nil, via: item,
-                                                      content: content, trigger: .test)
-            testing = false
+            let outcome = await IntegrationRunner.send(MeetingPayload.sample, folder: nil, via: item,
+                                                       content: content, trigger: .test)
+            // Another integration may be selected by now.
+            if selectedID == item.id { testResult = outcome }
+            if testingID == item.id { testingID = nil }
         }
     }
 }
@@ -391,7 +394,14 @@ struct SendMeetingSheet: View {
         .onAppear {
             guard !loaded else { return }
             loaded = true
-            content = integration.content
+            // Parts the meeting doesn't have yet start off (their toggles
+            // are disabled, so they couldn't be turned off otherwise).
+            var start = integration.content
+            start.notes = start.notes && !(meeting.enhancedNotes?.trimmed.isEmpty ?? true)
+            start.actionItems = start.actionItems && !MeetingPayload.actionItems(in: meeting.enhancedNotes ?? "").isEmpty
+            start.transcript = start.transcript && !meeting.transcript.isEmpty
+            start.myNotes = start.myNotes && !meeting.notes.trimmed.isEmpty
+            content = start
             instructions = integration.instructions
         }
     }

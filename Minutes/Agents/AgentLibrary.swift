@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 // MARK: - Settings and paths
 
@@ -26,6 +27,9 @@ enum AgentSettings {
 struct AgentPaths {
     /// The meetings folder.
     var meetings: URL
+    /// The chosen meetings folder is missing (a drive that isn't connected),
+    /// so `meetings` is the fallback: don't forget what agents have seen.
+    var fallback = false
     /// Holds Agents.json (who connected, what they've seen, the access log)
     /// and AgentStatus.json (what the app is recording or still working on).
     var data: URL
@@ -37,7 +41,8 @@ struct AgentPaths {
     /// The app's own folders: the meetings folder chosen in Settings.
     @MainActor static var app: AgentPaths {
         if let test = testOverride { return AgentPaths(meetings: test.folder.appendingPathComponent("Meetings"), data: test.folder) }
-        return AgentPaths(meetings: MeetingStore.configuredRoot().url, data: AppFolder.data)
+        let root = MeetingStore.configuredRoot()
+        return AgentPaths(meetings: root.url, fallback: root.problem != nil, data: AppFolder.data)
     }
 
     /// `MINUTES_MCP_TEST=<folder>` (Debug builds only) points the server at a
@@ -68,14 +73,14 @@ struct AgentStatus: Codable, Equatable {
     static func read(_ paths: AgentPaths) -> AgentStatus {
         guard let data = try? Data(contentsOf: paths.status),
               let status = try? JSONDecoder().decode(AgentStatus.self, from: data),
-              kill(status.pid, 0) == 0 else { return AgentStatus(recording: nil) }
+              status.pid > 0, kill(status.pid, 0) == 0 else { return AgentStatus(recording: nil) }
         return status
     }
 
     func write(_ paths: AgentPaths) {
         try? FileManager.default.createDirectory(at: paths.data, withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(self) else { return }
-        try? data.write(to: paths.status, options: .atomic)
+        try? PrivateFile.write(data, to: paths.status)
     }
 
     func state(of id: UUID) -> String {
@@ -97,8 +102,10 @@ struct AgentLedger: Codable {
         var lastSeen = Date()
         var requests = 0
         var blocked = false
-        /// Meeting id → the meeting.json modification time it was last given at.
-        var seen: [String: Double] = [:]
+        /// Meeting id → a fingerprint of what the agent was given
+        /// (`AgentLibrary.Item.fingerprint`), so re-saves that change nothing
+        /// it can see don't count as updates.
+        var seen: [String: String] = [:]
         /// Meetings last changed before this count as seen: a new agent's
         /// first "what's new" covers the last week, not every meeting ever.
         var baseline: Date?
@@ -119,16 +126,25 @@ struct AgentLedger: Codable {
 
     static let logLimit = 500
 
+    /// The ledger for showing; empty when there's none or it can't be read.
     static func read(_ paths: AgentPaths) -> AgentLedger {
-        guard let data = try? Data(contentsOf: paths.ledger) else { return AgentLedger() }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode(AgentLedger.self, from: data)) ?? AgentLedger()
+        load(paths) ?? AgentLedger()
     }
 
-    /// Reads, changes and writes the ledger while holding its lock.
+    /// Nil when the file exists but can't be read: then nothing may be
+    /// decided from it (who's blocked) or written over it.
+    static func load(_ paths: AgentPaths) -> AgentLedger? {
+        guard FileManager.default.fileExists(atPath: paths.ledger.path) else { return AgentLedger() }
+        guard let data = try? Data(contentsOf: paths.ledger) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(AgentLedger.self, from: data)
+    }
+
+    /// Reads, changes and writes the ledger while holding its lock. Nil (and
+    /// nothing written) when the ledger exists but can't be read.
     @discardableResult
-    static func update<T>(_ paths: AgentPaths, _ body: (inout AgentLedger) -> T) -> T {
+    static func update<T>(_ paths: AgentPaths, _ body: (inout AgentLedger) -> T) -> T? {
         try? FileManager.default.createDirectory(at: paths.data, withIntermediateDirectories: true)
         let fd = open(paths.lock.path, O_CREAT | O_RDWR, 0o600)
         if fd >= 0 { flock(fd, LOCK_EX) }
@@ -138,16 +154,13 @@ struct AgentLedger: Codable {
                 close(fd)
             }
         }
-        var ledger = read(paths)
+        guard var ledger = load(paths) else { return nil }
         let result = body(&ledger)
         if ledger.log.count > logLimit { ledger.log.removeFirst(ledger.log.count - logLimit) }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(ledger) {
-            try? data.write(to: paths.ledger, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: paths.ledger.path)
-        }
+        guard let data = try? encoder.encode(ledger), (try? PrivateFile.write(data, to: paths.ledger)) != nil else { return nil }
         return result
     }
 }
@@ -161,7 +174,7 @@ extension AgentLedger.Client {
         lastSeen = try c.decodeIfPresent(Date.self, forKey: .lastSeen) ?? firstSeen
         requests = try c.decodeIfPresent(Int.self, forKey: .requests) ?? 0
         blocked = try c.decodeIfPresent(Bool.self, forKey: .blocked) ?? false
-        seen = try c.decodeIfPresent([String: Double].self, forKey: .seen) ?? [:]
+        seen = (try? c.decodeIfPresent([String: String].self, forKey: .seen)) ?? [:]
         baseline = try c.decodeIfPresent(Date.self, forKey: .baseline)
     }
 }
@@ -187,10 +200,22 @@ final class AgentLibrary {
         var modified: Date
         /// "ready", "recording" or "processing".
         var state: String
+        /// A hash of everything agents can see of the meeting, so a save that
+        /// changes nothing they see (its readable files, its send log)
+        /// doesn't make it "updated".
+        var fingerprint: String
+    }
+
+    /// What says a cached meeting is still current: on a drive with coarse
+    /// times, the size and file number (a new one on every atomic save) too.
+    private struct Stamp: Equatable {
+        var modified: Date
+        var size: Int
+        var file: Int
     }
 
     let paths: AgentPaths
-    private var cache: [String: (modified: Date, meeting: Meeting)] = [:]
+    private var cache: [String: (stamp: Stamp, meeting: Meeting, fingerprint: String)] = [:]
 
     init(paths: AgentPaths) {
         self.paths = paths
@@ -206,19 +231,27 @@ final class AgentLibrary {
         var live: Set<String> = []
         for folder in folders {
             let file = folder.appendingPathComponent("meeting.json")
-            guard let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { continue }
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+                  let modified = attributes[.modificationDate] as? Date else { continue }
+            let stamp = Stamp(modified: modified, size: (attributes[.size] as? NSNumber)?.intValue ?? -1,
+                              file: (attributes[.systemFileNumber] as? NSNumber)?.intValue ?? -1)
             live.insert(file.path)
             var meeting: Meeting
-            if let cached = cache[file.path], cached.modified == modified {
+            let fingerprint: String
+            if let cached = cache[file.path], cached.stamp == stamp {
                 meeting = cached.meeting
+                fingerprint = cached.fingerprint
             } else {
                 guard let data = try? Data(contentsOf: file), let decoded = try? decoder.decode(Meeting.self, from: data) else { continue }
                 meeting = decoded
-                cache[file.path] = (modified, meeting)
+                if let folderID = UUID(uuidString: folder.lastPathComponent) { meeting.id = folderID }
+                fingerprint = Self.fingerprint(meeting)
+                cache[file.path] = (stamp, meeting, fingerprint)
             }
             if let folderID = UUID(uuidString: folder.lastPathComponent) { meeting.id = folderID }
             guard !meeting.keepPrivate else { continue }
-            out.append(Item(meeting: meeting, folder: folder, modified: modified, state: status.state(of: meeting.id)))
+            out.append(Item(meeting: meeting, folder: folder, modified: modified, state: status.state(of: meeting.id),
+                            fingerprint: fingerprint))
         }
         cache = cache.filter { live.contains($0.key) }
         return out.sorted { $0.meeting.createdAt > $1.meeting.createdAt }
@@ -227,6 +260,14 @@ final class AgentLibrary {
     func item(_ id: String) -> Item? {
         guard let uuid = UUID(uuidString: id.trimmed) else { return nil }
         return items().first { $0.meeting.id == uuid }
+    }
+
+    static func fingerprint(_ m: Meeting) -> String {
+        var parts = [m.displayTitle, iso(m.createdAt), String(Int(m.duration)), m.attendees.joined(separator: "\u{1F}"),
+                     m.enhancedNotes ?? "", m.notes]
+        parts += m.transcript.map { "\(m.label(for: $0))\u{1F}\(Int($0.start))\u{1F}\($0.text)" }
+        let digest = SHA256.hash(data: Data(parts.joined(separator: "\u{1E}").utf8))
+        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: Shapes returned to agents
@@ -293,13 +334,27 @@ final class AgentLibrary {
         ISO8601DateFormatter().string(from: date)
     }
 
+    /// With milliseconds, for cursors.
+    static func preciseISO(_ date: Date) -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.string(from: date)
+    }
+
     /// A date from an agent: ISO 8601 (with or without time), or "today",
-    /// "yesterday", "7d", "2w", "3m" (days, weeks, months ago).
-    static func date(_ text: String?) -> Date? {
+    /// "yesterday", "7d", "2w", "3m" (days, weeks, months ago). With
+    /// `endOfDay`, a day without a time (2026-12-01, today, yesterday) means
+    /// its last moment, so "until 2026-12-01" includes that day.
+    static func date(_ text: String?, endOfDay: Bool = false) -> Date? {
         guard let raw = text?.trimmed.lowercased(), !raw.isEmpty else { return nil }
         let cal = Calendar.current
-        if raw == "today" { return cal.startOfDay(for: Date()) }
-        if raw == "yesterday" { return cal.date(byAdding: .day, value: -1, to: cal.startOfDay(for: Date())) }
+        func day(_ start: Date?) -> Date? {
+            guard let start else { return nil }
+            guard endOfDay, let next = cal.date(byAdding: .day, value: 1, to: start) else { return start }
+            return next.addingTimeInterval(-0.001)
+        }
+        if raw == "today" { return day(cal.startOfDay(for: Date())) }
+        if raw == "yesterday" { return day(cal.date(byAdding: .day, value: -1, to: cal.startOfDay(for: Date()))) }
         if let unit = raw.last, let n = Int(raw.dropLast()), n >= 0 {
             switch unit {
             case "h": return Date().addingTimeInterval(-Double(n) * 3600)
@@ -313,9 +368,9 @@ final class AgentLibrary {
         if let d = full.date(from: text!.trimmed) { return d }
         full.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let d = full.date(from: text!.trimmed) { return d }
-        let day = DateFormatter()
-        day.locale = Locale(identifier: "en_US_POSIX")
-        day.dateFormat = "yyyy-MM-dd"
-        return day.date(from: text!.trimmed)
+        let dateOnly = DateFormatter()
+        dateOnly.locale = Locale(identifier: "en_US_POSIX")
+        dateOnly.dateFormat = "yyyy-MM-dd"
+        return day(dateOnly.date(from: text!.trimmed))
     }
 }

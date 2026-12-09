@@ -24,9 +24,14 @@ final class AppModel {
     var alertTitle: String?
 
     @ObservationIgnored private var keepLoadedObserver: NSObjectProtocol?
-    /// Recordings still being finished (speakers, notes, sending), for agents.
-    private var finishing: Set<UUID> = []
-    @ObservationIgnored private var agentStatusTask: Task<Void, Never>?
+    /// Recordings still being finished (speakers, notes, sending), for
+    /// agents: how many finishes are under way for each (a resumed recording
+    /// can stop again before the last one's notes are done).
+    private var finishing: [UUID: Int] = [:]
+    /// Meetings created but not yet recording or transcribing, so agents
+    /// don't take them for finished (empty) meetings.
+    private var starting: Set<UUID> = []
+    @ObservationIgnored private var lastAgentStatus: AgentStatus?
 
     /// Set by the main window so notifications and the menu bar can reopen it.
     @ObservationIgnored var openMainWindow: (() -> Void)?
@@ -50,7 +55,7 @@ final class AppModel {
             dictation.activate()
             // Load a kept model now, and follow the setting from here on.
             MLXUsage.applyKeepLoaded()
-            startAgentStatus()
+            syncAgentStatus()
             keepLoadedObserver = NotificationCenter.default.addObserver(
                 forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
                     MainActor.assumeIsolated { MLXUsage.applyKeepLoaded() }
@@ -106,7 +111,11 @@ final class AppModel {
         let event = event ?? calendar.currentEvent()
         let meeting = store.create(title: event?.title ?? "", attendees: event?.attendees ?? [], eventID: event?.id)
         meetingEnd.recordingWillStart(callApp: callApp)
-        Task { await recorder.start(meetingID: meeting.id, store: store) }
+        starting.insert(meeting.id)
+        Task {
+            await recorder.start(meetingID: meeting.id, store: store)
+            starting.remove(meeting.id)
+        }
     }
 
     /// Starts a recording because a watched app began a call.
@@ -122,7 +131,11 @@ final class AppModel {
     func startRecording(_ id: UUID) {
         guard !recorder.isBusy else { return }
         meetingEnd.recordingWillStart(callApp: nil)
-        Task { await recorder.start(meetingID: id, store: store) }
+        starting.insert(id)
+        Task {
+            await recorder.start(meetingID: id, store: store)
+            starting.remove(id)
+        }
     }
 
     func stopRecording() {
@@ -132,11 +145,14 @@ final class AppModel {
 
     /// Tells speakers apart, then writes the notes, so they can use the names.
     private func recordingFinished(_ recording: FinishedRecording) {
-        finishing.insert(recording.meetingID)
+        let id = recording.meetingID
+        finishing[id, default: 0] += 1
         Task {
-            defer { finishing.remove(recording.meetingID) }
+            defer {
+                finishing[id, default: 1] -= 1
+                if finishing[id] == 0 { finishing.removeValue(forKey: id) }
+            }
             await notes.separateSpeakers(after: recording, store: store, people: people)
-            let id = recording.meetingID
             let settings = AppSettings.current
             if settings.autoEnhance, settings.llmConfigured,
                let meeting = store[id], !meeting.transcript.isEmpty {
@@ -151,21 +167,19 @@ final class AppModel {
 
     /// Keeps AgentStatus.json (read by `Minutes --mcp`) up to date: what's
     /// recording and what's still being written up, so agents wait for it.
-    private func startAgentStatus() {
-        agentStatusTask = Task { [weak self] in
-            var last: AgentStatus?
-            while !Task.isCancelled {
-                guard let self else { return }
-                let recording = self.recorder.isBusy ? self.recorder.meetingID : nil
-                let busy = self.finishing.union(self.notes.enhancing).union(self.notes.transcribing.keys)
-                let status = AgentStatus(recording: recording, processing: busy.sorted { $0.uuidString < $1.uuidString })
-                if status != last {
-                    status.write(AgentPaths.app)
-                    last = status
-                }
-                try? await Task.sleep(for: .seconds(1))
-            }
+    /// Written as soon as any of that changes (observation re-registers
+    /// itself each time).
+    private func syncAgentStatus() {
+        let status = withObservationTracking {
+            let recording = recorder.isBusy ? recorder.meetingID : nil
+            let busy = Set(finishing.keys).union(starting).union(notes.enhancing).union(notes.transcribing.keys)
+            return AgentStatus(recording: recording, processing: busy.sorted { $0.uuidString < $1.uuidString })
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.syncAgentStatus() }
         }
+        guard status != lastAgentStatus else { return }
+        status.write(AgentPaths.app)
+        lastAgentStatus = status
     }
 
     // MARK: Files
@@ -304,6 +318,8 @@ final class AppModel {
     func send(_ meetingID: UUID, via integrationID: UUID, content: Integration.Content? = nil,
               instructions: String? = nil, automatic: Bool = false) async -> SendRecord? {
         guard let meeting = store[meetingID], let integration = integrations[integrationID] else { return nil }
+        // Marked private while an automatic send was waiting its turn.
+        if automatic && meeting.keepPrivate { return nil }
         let key = "\(meetingID)/\(integrationID)"
         guard !sending.contains(key) else { return nil }
         sending.insert(key)
@@ -322,9 +338,12 @@ final class AppModel {
     /// "Send after each meeting", unless the meeting is kept private. Failures
     /// show as a notification and in the meeting's Send sheet.
     private func sendAutomatically(_ id: UUID) async {
-        guard let meeting = store[id], !meeting.keepPrivate, !meeting.transcript.isEmpty else { return }
-        for integration in integrations.automatic where MeetingPayload.hasContent(meeting, integration.content) {
-            guard let record = await send(id, via: integration.id, automatic: true), !record.ok else { continue }
+        for integration in integrations.automatic {
+            // Read afresh each time: earlier sends take a while, and the
+            // meeting may have been marked private or changed meanwhile.
+            guard let meeting = store[id], !meeting.keepPrivate, !meeting.transcript.isEmpty else { return }
+            guard MeetingPayload.hasContent(meeting, integration.content),
+                  let record = await send(id, via: integration.id, automatic: true), !record.ok else { continue }
             Notifier.shared.post(title: "Couldn't send “\(meeting.displayTitle)” to \(integration.displayName)",
                                  body: record.detail)
         }
@@ -346,7 +365,9 @@ final class AppModel {
         panel.message = "Choose a recording to transcribe"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let meeting = store.create(title: url.deletingPathExtension().lastPathComponent)
+        starting.insert(meeting.id)
         Task {
+            defer { starting.remove(meeting.id) }
             await notes.transcribeFile(url, into: meeting.id, store: store, people: people)
             let settings = AppSettings.current
             if settings.autoEnhance, settings.llmConfigured, !(store[meeting.id]?.transcript.isEmpty ?? true) {
