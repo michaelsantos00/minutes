@@ -13,6 +13,13 @@ struct MeetingDetailView: View {
     @State private var showLiveTranscript = true
     @State private var question = ""
     @State private var calendarPlan: CalendarService.NotesPlan?
+    /// The integration the Send sheet is open for.
+    @State private var sendTo: SendTarget?
+    @Environment(\.openSettings) private var openSettings
+
+    struct SendTarget: Identifiable {
+        let id: UUID
+    }
 
     private var meeting: Meeting { app.store[meetingID] ?? Meeting(id: meetingID) }
     private var binding: Binding<Meeting> { app.store.binding(for: meetingID) }
@@ -62,6 +69,9 @@ struct MeetingDetailView: View {
             Button("Cancel", role: .cancel) {}
         } message: { plan in
             Text(plan.message)
+        }
+        .sheet(item: $sendTo) { target in
+            SendMeetingSheet(meetingID: meetingID, integrationID: target.id)
         }
         .onAppear(perform: pickInitialTab)
         .onChange(of: isLive) { _, live in
@@ -150,6 +160,24 @@ struct MeetingDetailView: View {
                 }
                 .disabled(isLive || app.notes.enhancing.contains(meetingID) || (meeting.enhancedNotes?.trimmed.isEmpty ?? true))
                 .help("Add the summary and action items to this meeting's calendar event, or to a new event")
+                Menu("Send to") {
+                    ForEach(app.integrations.items) { item in
+                        Button {
+                            sendTo = SendTarget(id: item.id)
+                        } label: {
+                            Label(item.displayName, systemImage: item.kind.symbol)
+                        }
+                        .disabled(!item.isReady)
+                    }
+                    if !app.integrations.items.isEmpty { Divider() }
+                    Button(app.integrations.items.isEmpty ? "Set Up Integrations…" : "Manage Integrations…") {
+                        UserDefaults.standard.set("integrations", forKey: SettingsView.tabKey)
+                        openSettings()
+                    }
+                }
+                .disabled(isLive)
+                Toggle("Keep Private", isOn: binding.keepPrivate)
+                    .help("Not sent by integrations set to send after each meeting, and hidden from AI agents")
                 Divider()
                 Button("Show in Finder") { app.revealInFinder(meetingID) }
                 Divider()

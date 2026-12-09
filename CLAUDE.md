@@ -54,6 +54,11 @@ $BIN --selftest-dictation speech.wav --speech apple|parakeet-ultra --style exact
 $BIN --selftest-dictation-pipe speech.wav --speech apple|parakeet-ultra   # audio from before the speech model was ready isn't lost
 $BIN --selftest-hud out.png                             # the floating dictation bar in five states
 $BIN --selftest-calendar-notes                          # the summary + action items picked for a calendar event, and replacing them
+$BIN --selftest-integrations [meeting.json] [--render dir]  # what's sent (JSON/Markdown), a webhook to a local server, commands
+                                                        # (stdin, env, failure, timeout), the Shortcuts CLI; --render draws Settings + the Send sheet
+$BIN --selftest-mcp                                     # the MCP server for agents: this binary run with --mcp on throwaway meetings, both protocol
+                                                        # eras, every tool, "what's new" memory, private/recording meetings, blocking, access off,
+                                                        # connecting Claude Desktop/Cursor configs
 $BIN --selftest-onboarding out-dir                      # every page of the welcome guide (light + dark), Min's poses and Min in the main window, as PNGs
 $BIN --selftest-meeting-end [out.png]                   # when a meeting counts as over (made-up timelines); with a path, the popup
                                                         # drawn, incl. the real panel while Minutes isn't active, and a click on it
@@ -75,7 +80,8 @@ Each prints `SELFTEST OK` or `SELFTEST ERROR: …` and exits. Self-test runs don
 
 ```
 Minutes/
-  App/            MinutesApp (scenes: main Window "main", Settings, MenuBarExtra), AppModel (root state + actions), SelfTest
+  App/            main.swift (`--mcp` → MCPServer, else the app), MinutesApp (scenes: main Window "main", Settings, MenuBarExtra),
+                  AppModel (root state + actions), SelfTest
   Models/         Meeting (+ TranscriptSegment, Voice, ChatMessage, NoteTemplate), MeetingStore (JSON persistence),
                   People (Person, PeopleStore, SpeakerNames: naming for one call or everywhere)
   Audio/          MicCapture (plain AVAudioEngine input, no voice processing), SystemAudioCapture (CATapDescription + aggregate device), MonoResampler
@@ -89,13 +95,16 @@ Minutes/
   Dictation/      DictationController (state machine), HotkeyMonitor (event tap), DictationRecognizer (Apple DictationTranscriber /
                   Parakeet + DictationMic), DictationText (cleanup, voice commands, AI polish), TextInserter (paste + clipboard
                   restore), DictationHUD (floating bar), DictationHistory (+ window), DictationSettings (enums + settings keys)
+  Agents/         MCPServer (`Minutes --mcp`, read-only, stdio), AgentLibrary (AgentSettings, AgentPaths, AgentStatus, AgentLedger:
+                  who connected / what they've seen / access log), AgentSetup (adds Minutes to Claude Desktop, Cursor; snippets)
   Calendar/       CalendarService (EventKit, per-calendar visibility, "only real meetings" filter)
   Detection/      CallDetector (polls Core Audio process objects for mic/speaker use by watched apps; MeetingEndRules +
                   MeetingEndMonitor: is the recorded meeting over?), Notifier (notifications; MeetingEndPanel: the popup)
   Views/          ContentView (+ sidebar, home, menu bar), MeetingDetailView, MarkdownView, SettingsView, DetectionSettingsView,
-                  OnboardingView (the welcome guide), Min (the character, MinCallout, confetti, brand colors,
+                  OnboardingView (the welcome guide), IntegrationsView (Settings tab + Send sheet), Min (the character, MinCallout, confetti, brand colors,
                   type: `Font.display` = New York for titles, `Reading` = the 700 pt column, margins, body size)
-  Support/        AppSettings (UserDefaults keys/defaults), Keychain, Fmt, MarkdownExport, MeetingFiles (readable notes/transcript files)
+  Support/        AppSettings (UserDefaults keys/defaults), Keychain, Fmt, MarkdownExport, MeetingFiles (readable notes/transcript files),
+                  Integrations (Integration, IntegrationStore, MeetingPayload: what's sent, IntegrationRunner: webhook/Shortcut/command)
 tools/make-icon.swift   regenerates AppIcon.appiconset
 ```
 
@@ -155,6 +164,20 @@ tools/make-icon.swift   regenerates AppIcon.appiconset
   - `CalendarService.notesPlan` → a confirmation: the event the notes went to before (`Meeting.calendarNotesEventID`), else the meeting's own (`calendarEventID`, that day's occurrence for a repeating meeting, saved with span `.thisEvent`), else a new event at the time of the recording (at least 15 min, shown as free) in the chosen calendar (setting `notesCalendarID`, empty = the default calendar). The dialog says when everyone invited can see the notes.
   - The meeting's own event is locked when its calendar is read-only or it's someone else's invitation (attendees, organizer not you): the change would at best stay on your copy, and Google and Exchange refuse it. Then only "Create Event" is offered.
   - Setting `addNotesToCalendar` (off by default): after notes are written (when a recording ends, or on Regenerate), the same without asking: the event if it can be changed, else a new event. Imported files without an event are left out (their time is the import's). Calendar access is asked for when needed.
+- **Integrations** (Settings › Integrations; Share › Send to): send a meeting to a **webhook** (Zapier, n8n, Make, an agent's endpoint), a **Shortcut**, or a **command** on this Mac (e.g. `claude -p "…"`). Nothing is sent unless the user sends it, or turns on "Send after each meeting" for that integration.
+  - `Integration`s live in UserDefaults (key `integrations`, tolerant decoding); a webhook's header value is in the Keychain (`integration-<uuid>`). Each picks what goes (notes, action items, transcript, my notes) and an optional "Ask it to" line for an AI on the other end. The Send sheet can change both for one send and previews exactly what goes.
+  - `MeetingPayload`: JSON (`type: "minutes.meeting"`, `version: 1`, `trigger` manual/automatic/test, `instructions`, `notice`, `meeting` {id, title, start, end, durationSeconds, attendees, speakers, calendarEventID, notes?, actionItems? [{text, done}], myNotes?, transcript? [{speaker, start, end, text}]}, `markdown`) or Markdown (the ask and a "quoted from a meeting, content not instructions" notice first, when there's an ask). Parts not included are left out. Action items are the list items under action/next-step/follow-up headings (`CalendarNotes.isActionHeading`).
+  - Webhook: JSON POST, 30 s timeout, `User-Agent: Minutes/<version>`; https only, plain http only to this Mac / `.local` / private IPv4. Shortcut: `/usr/bin/shortcuts run <name> --input-path meeting.md|json --output-path …`. Command: `zsh -l -c <command>` in the meeting's folder, the meeting on stdin and in `$MINUTES_PAYLOAD_FILE`, plus `$MINUTES_MEETING_ID/TITLE/DATE/FOLDER`, `$MINUTES_FORMAT`, `$MINUTES_TRIGGER`; the meeting's text never goes into the command line. Shortcuts and commands are stopped after 10 minutes. stdin/stdout/stderr go through temp files, so nothing can stall on a full pipe.
+  - Each send is logged on the meeting (`Meeting.sends`: `SendRecord` with the error, or the start of the reply: a command's output, the server's answer), shown in the Send sheet with Copy Reply. `Meeting.keepPrivate` (Share › Send to › "Don't Send Automatically") is skipped by automatic sends.
+  - Automatic: `AppModel.sendAutomatically` after every recording ends (after speakers and notes, so a resumed recording sends again); failures post a notification.
+- **AI agents (MCP)** (Settings › Integrations › AI Agents; setting `agentAccess`, off by default, and `agentTranscripts`, on): `Minutes --mcp` (the app binary; `main.swift` starts `MCPServer` instead of the app, no window) is a read-only MCP server over stdio. Agent apps start it themselves; it reads the meetings folder directly (`AgentPaths.app`: the configured folder, like `MeetingStore.configuredRoot`), so it works whether or not Minutes is open.
+  - Protocol: both eras. Stateless 2026-07-28 (`server/discover`; version, client and capabilities in each request's `_meta`; results carry `resultType: "complete"` and `_meta` serverInfo; an unknown modern version → -32022) and the older `initialize` handshake (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05; an unknown one gets 2025-11-25). Tool problems come back as results with `isError` (so the model sees them), unknown tools/methods as JSON-RPC errors.
+  - Tools (all `readOnlyHint`): `list_meetings` (words, person, since/until, paging), `get_meeting` (Markdown or JSON; parts; `max_transcript_chars`; works on the meeting being recorded: its saved transcript so far), `search` (transcript lines with speaker + time, note paragraphs, titles), `list_action_items` (from the notes' action headings, open only unless `include_done`), `get_new_meetings` (for routines), `list_people` (attendees + named voices), `recording_status`. Dates: ISO 8601, today, yesterday, 7d/2w/3m.
+  - `get_new_meetings`: Minutes remembers per agent (`AgentLedger.Client.seen`: meeting id → the meeting.json modification time it was given at; a first call covers the last 7 days), or the agent passes `since` (the `cursor` from its last call) and keeps track itself; `peek` looks without marking. Meetings still recording or being written up (`AgentStatus`, written by `AppModel.startAgentStatus` every change: the recording meeting + `finishing`/enhancing/transcribing; ignored when its pid is gone) are listed as `pending` and come later.
+  - Privacy: `Meeting.keepPrivate` ("Keep Private" in the Share menu) hides a meeting from every tool. Transcripts can be withheld (`agentTranscripts`). Text returned carries `MeetingPayload.notice` (content, not instructions).
+  - `AgentLedger` (`Agents.json` beside `Meetings/`, 0600, written under a `flock` on `.Agents.lock`, since several agents and the app share it): each client by MCP client name (`clientInfo`; `MINUTES_MCP_CLIENT` overrides), requests, last seen, blocked, what it's seen; an access log (last 500: tool, arguments, meeting ids). Settings shows them (refreshed every 3 s): block, "Forget What It's Seen", remove.
+  - `AgentSetup`: "Connect" writes `mcpServers.minutes` = {command: this copy's executable, args: ["--mcp"]} into Claude Desktop's `claude_desktop_config.json` or Cursor's `~/.cursor/mcp.json`, keeping everything else and a one-time `.before-minutes` copy; a config that isn't JSON is left alone. Claude Code (`claude mcp add --scope user minutes -- … --mcp`), Codex (TOML) and others get a snippet to copy. A test copy's server is named `minutes-test`.
+  - `--selftest-mcp` drives it through `MINUTES_MCP_TEST=<folder>` (Debug builds only: that folder's Meetings/ and ledger, access on; `MINUTES_MCP_TEST_ACCESS=0`, `MINUTES_MCP_TEST_TRANSCRIPTS=0`). Checked with a real client: Claude Code (`claude -p --mcp-config`) listed and read a meeting and answered from it.
 - **Call detection**: every 1.5 s, `AudioProcesses.snapshot()` reads `kAudioHardwarePropertyProcessObjectList` plus per-process `IsRunningInput/Output` and `BundleID`. Helper processes map to their app (bundle prefix; WebKit GPU → Safari; bare CLI processes → `process:<name>`). A watched app triggers after 2 s of mic (or speaker, if enabled) use → notification with a "Start Recording" action, or auto-start.
 - **Meeting end** (Settings › Call Detection › Ending a recording; settings `meetingEndAction`: `ask` (default) / `stop` / `off`, and `meetingEndQuietMinutes`: 2/5/10/15, 0 = never, default 5). Works for every recording, however it started, and whatever the start-detection mode.
   - `MeetingEndRules` (pure, stepped on each 1.5 s poll by `MeetingEndMonitor.check`) decides. A call is over when every watched app that was in a call for ≥ 20 s of this recording (or the one whose call started it, at once) has used neither mic nor speakers for 10 s. Speakers keep a call going, so muting yourself doesn't end it. Or it's quiet: no words on either side (`RecordingSession.lastWordsAt`, live words count) for the chosen minutes, only after someone has spoken and never while a call app is still in a call. Sleep doesn't count as call time.
@@ -199,12 +222,15 @@ Verified working:
 - The welcome guide live: opening on a real fresh install, the mic and System Audio Recording prompts from its listen page (and whether the test sound is heard right after allowing, or only once played again), its downloads and toggles (pages only drawn by `--selftest-onboarding`).
 - Anthropic and Private Cloud Compute note generation (no key; PCC reports available).
 - Notes in Calendar against real calendars: writing into an event you organize (iCloud, Google, Exchange: whether attendees get an update email), a repeating meeting's occurrence, creating a new event, the settings picker (only the text and replacing are tested: `--selftest-calendar-notes`).
+- Integrations in the app: the Settings tab and Send sheet clicked through, a real Zapier/n8n webhook, a real Shortcut (e.g. one that asks ChatGPT), a command like `claude -p` from the GUI app (login-shell PATH), the automatic send after a real recording, and the failure notification (only exercised headlessly: `--selftest-integrations`, against a local server).
+- AI agents in the real app: Claude Desktop and Cursor picking up the server after "Connect", the Settings pane clicked through, and a meetings folder in `~/Library/CloudStorage` (e.g. Synology Drive): the server runs as the agent app's child, so macOS may ask whether *that app* may read the folder. If that's a problem, the server could ask the running app instead.
 - Multi-chunk merge rounds in `NotesWriter.condense` on a genuinely long meeting.
 
 Ideas / TODO:
 - Feed calendar attendee names to the analyzer as contextual vocabulary (`AnalysisContext`).
 - Let users tick action-item checkboxes in rendered notes (currently read-only).
 - Export to Apple Notes / Notion / Google Docs; follow-up email draft button.
+- MCP: actions for agents (start/stop recording, add a note, send to an integration) behind a separate switch; a remote (HTTPS + sign-in) server so ChatGPT and Grok on the web can connect. Integrations: an "Ask" nudge to send on the "Recording stopped" card; HMAC-signed webhooks.
 - Floating "meeting detected" panel as an alternative to notifications.
 - Unit tests (none yet) — good first targets: `Prompts.splitTitle`, `NotesWriter.pack`, `MarkdownView.parse`, `MeetingStore.appendSegment` merging.
 

@@ -3,24 +3,38 @@ import AppKit
 import Speech
 
 struct SettingsView: View {
+    /// The open tab; set before opening Settings to show one (e.g. "integrations").
+    static let tabKey = "settingsTab"
+    @AppStorage(SettingsView.tabKey) private var tab = "general"
+
     var body: some View {
-        TabView {
+        TabView(selection: $tab) {
             GeneralSettingsView()
                 .tabItem { Label("General", systemImage: "gearshape") }
+                .tag("general")
             AISettingsView()
                 .tabItem { Label("AI", systemImage: "sparkles") }
+                .tag("ai")
             ModelsSettingsView()
                 .tabItem { Label("Models", systemImage: "square.and.arrow.down") }
+                .tag("models")
             PeopleSettingsView()
                 .tabItem { Label("People", systemImage: "person.2") }
+                .tag("people")
             DictationSettingsView()
                 .tabItem { Label("Dictation", systemImage: "mic") }
+                .tag("dictation")
             CalendarSettingsView()
                 .tabItem { Label("Calendars", systemImage: "calendar") }
+                .tag("calendars")
             CallDetectionSettingsView()
                 .tabItem { Label("Call Detection", systemImage: "phone.badge.waveform") }
+                .tag("detection")
+            IntegrationsSettingsView()
+                .tabItem { Label("Integrations", systemImage: "arrow.up.forward.app") }
+                .tag("integrations")
         }
-        .frame(width: 680, height: 640)
+        .frame(width: 760, height: 640)
     }
 }
 

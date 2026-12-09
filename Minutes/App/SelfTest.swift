@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import SwiftUI
 import AppKit
+import Network
 
 /// Command-line checks, e.g.
 ///   Minutes --selftest-file speech.aiff [--engine parakeet-ultra]
@@ -22,6 +23,8 @@ import AppKit
 ///   Minutes --selftest-hud out.png              (the floating bar, in a few states)
 ///   Minutes --selftest-meeting-end [out.png]    (when a meeting counts as over; the popup, drawn)
 ///   Minutes --selftest-calendar-notes           (what goes into a calendar event, and replacing it)
+///   Minutes --selftest-integrations [meeting.json]  (what's sent; a webhook to a local server, commands, Shortcuts)
+///   Minutes --selftest-mcp                      (the MCP server for agents, run as a child process on throwaway meetings)
 ///   Minutes --selftest-onboarding out-dir        (every page of the welcome guide, light and dark, Min's poses, Min in the main window)
 ///   Minutes --selftest-brand-shots docs/images  (README product shots, from the app's views)
 ///   Minutes --selftest-dictation-pipe speech.wav [--speech …]  (audio before the model is ready isn't lost)
@@ -66,6 +69,15 @@ enum SelfTest {
         } else if let i = args.firstIndex(of: "--selftest-onboarding"), i + 1 < args.count {
             let path = args[i + 1]
             run { try await onboardingTest(path) }
+        } else if let i = args.firstIndex(of: "--selftest-integrations") {
+            let path = i + 1 < args.count && !args[i + 1].hasPrefix("--") ? args[i + 1] : nil
+            let render = args.firstIndex(of: "--render").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+            run {
+                try await integrationsTest(path)
+                if let render { try await integrationsRender(render) }
+            }
+        } else if args.contains("--selftest-mcp") {
+            run { try await mcpTest() }
         } else if args.contains("--selftest-calendar-notes") {
             run { try await MainActor.run { try calendarNotesTest() } }
         } else if args.contains("--selftest-popular") {
@@ -212,6 +224,423 @@ enum SelfTest {
     /// The summary and action items picked out of each template's notes, the
     /// block's text, and adding it to event notes twice (it replaces itself
     /// and leaves the call link and anything written after it alone).
+    /// Everything an integration sends, and each way of sending it: a webhook
+    /// to a server on this Mac, commands (output, failure, stdin, environment),
+    /// and the Shortcuts command line. Nothing leaves the Mac.
+    static func integrationsTest(_ path: String?) async throws {
+        func check(_ ok: Bool, _ what: String) throws {
+            out((ok ? "ok    " : "FAIL  ") + what)
+            if !ok { throw IntegrationRunner.Failure(what) }
+        }
+        var meeting = MeetingPayload.sample
+        if let path {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            meeting = try decoder.decode(Meeting.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+            out("meeting: \(meeting.displayTitle) · \(meeting.transcript.count) lines")
+        }
+        let all = Integration.Content(notes: true, actionItems: true, transcript: true, myNotes: true)
+
+        // Action items, from the notes' headings.
+        let items = MeetingPayload.actionItems(in: """
+            ## Summary
+            - not an action
+            ## Next steps
+            - [ ] Sarah: send the draft
+            - [x] Book the room
+            1. Call Dan
+            ### Later
+            - Plan the offsite
+            ## Decisions
+            - Ship on Monday
+            """)
+        try check(items.map(\.text) == ["Sarah: send the draft", "Book the room", "Call Dan", "Plan the offsite"],
+                  "action items: \(items.map(\.text))")
+        try check(items.map(\.done) == [false, true, false, false], "checkboxes")
+
+        // JSON: the parts asked for, and nothing else.
+        let json = try MeetingPayload.json(meeting, content: all, instructions: "Draft a follow-up", trigger: .test)
+        let object = try JSONSerialization.jsonObject(with: json) as? [String: Any] ?? [:]
+        let body = object["meeting"] as? [String: Any] ?? [:]
+        try check(object["type"] as? String == "minutes.meeting" && object["version"] as? Int == 1, "json type and version")
+        try check(object["instructions"] as? String == "Draft a follow-up", "json instructions")
+        try check(body["title"] as? String == meeting.displayTitle, "json title")
+        try check((body["transcript"] as? [Any])?.count == meeting.transcript.count, "json transcript lines")
+        let notesOnly = try MeetingPayload.json(meeting, content: Integration.Content(notes: true, actionItems: false), trigger: .test)
+        let notesBody = (try JSONSerialization.jsonObject(with: notesOnly) as? [String: Any])?["meeting"] as? [String: Any] ?? [:]
+        try check(notesBody["transcript"] == nil && notesBody["myNotes"] == nil && notesBody["actionItems"] == nil,
+                  "json leaves out what isn't included: \(notesBody.keys.sorted())")
+        out("json: \(json.count) bytes, keys \(body.keys.sorted().joined(separator: ", "))")
+
+        // Markdown.
+        let markdown = MeetingPayload.markdown(meeting, content: Integration.Content(notes: false, actionItems: true),
+                                               instructions: "Make tasks")
+        try check(markdown.hasPrefix("Make tasks") && markdown.contains(MeetingPayload.notice), "markdown starts with the ask and the notice")
+        try check(!markdown.contains("## Transcript"), "markdown without the transcript")
+        out("markdown:\n" + markdown.split(separator: "\n", omittingEmptySubsequences: false).prefix(14).map { "    " + $0 }.joined(separator: "\n"))
+        try check(!MeetingPayload.hasContent(Meeting(), all), "an empty meeting has nothing to send")
+
+        // Webhook addresses.
+        for (url, allowed) in [("https://hooks.zapier.com/x", true), ("http://localhost:5678/webhook", true),
+                               ("http://192.168.1.20/hook", true), ("http://n8n.local/hook", true),
+                               ("http://example.com/hook", false), ("ftp://example.com", false), ("hooks.zapier.com", false),
+                               ("http://172.32.0.1/", false), ("http://10.0.0.5/", true)] {
+            try check(((try? IntegrationRunner.webhookURL(url)) != nil) == allowed, "webhook address \(url) \(allowed ? "allowed" : "refused")")
+        }
+
+        // A webhook to a server on this Mac.
+        let server = try await LocalHTTPServer.start(reply: "{\"received\":true}")
+        defer { server.stop() }
+        var hook = Integration(kind: .webhook)
+        hook.url = "http://127.0.0.1:\(server.port)/minutes"
+        hook.content = all
+        let sent = await IntegrationRunner.send(meeting, folder: nil, via: hook, trigger: .test)
+        try check(sent.ok && sent.detail.contains("received"), "webhook sent: \(sent.detail)")
+        let request = server.requests.first ?? ""
+        try check(request.hasPrefix("POST /minutes "), "webhook method and path")
+        try check(request.lowercased().contains("content-type: application/json"), "webhook content type")
+        let posted = request.components(separatedBy: "\r\n\r\n").dropFirst().joined(separator: "\r\n\r\n")
+        let postedObject = try JSONSerialization.jsonObject(with: Data(posted.utf8)) as? [String: Any]
+        try check((postedObject?["meeting"] as? [String: Any])?["title"] as? String == meeting.displayTitle, "webhook body is the meeting")
+        let refused = LocalHTTPServer.Status(code: 401)
+        server.nextStatus = refused
+        let denied = await IntegrationRunner.send(meeting, folder: nil, via: hook, trigger: .test)
+        try check(!denied.ok && denied.detail.contains("401"), "webhook error: \(denied.detail)")
+
+        // Commands: stdin, environment, output, failure.
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("minutes-integrations-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var command = Integration(kind: .command)
+        command.format = .markdown
+        command.content = all
+        command.command = "cat > got.md; printf 'title=%s folder=%s' \"$MINUTES_MEETING_TITLE\" \"$(basename \"$MINUTES_MEETING_FOLDER\")\""
+        let ran = await IntegrationRunner.send(meeting, folder: folder, via: command, trigger: .test)
+        try check(ran.ok && ran.detail == "title=\(meeting.displayTitle) folder=\(folder.lastPathComponent)", "command output: \(ran.detail)")
+        let got = (try? String(contentsOf: folder.appendingPathComponent("got.md"), encoding: .utf8)) ?? ""
+        try check(got == MeetingPayload.markdown(meeting, content: all), "command got the meeting on stdin (\(got.count) chars)")
+        command.format = .json
+        command.command = "python3 -c 'import json,os,sys; a=json.load(sys.stdin); b=json.load(open(os.environ[\"MINUTES_PAYLOAD_FILE\"])); print(a==b, a[\"type\"])'"
+        let parsed = await IntegrationRunner.send(meeting, folder: folder, via: command, trigger: .test)
+        try check(parsed.ok && parsed.detail == "True minutes.meeting", "command JSON on stdin and in $MINUTES_PAYLOAD_FILE: \(parsed.detail)")
+        command.command = "echo nope >&2; exit 3"
+        let failed = await IntegrationRunner.send(meeting, folder: folder, via: command, trigger: .test)
+        try check(!failed.ok && failed.detail.contains("code 3") && failed.detail.contains("nope"), "command failure: \(failed.detail)")
+        let started = Date()
+        let slow = try await IntegrationRunner.run(URL(fileURLWithPath: "/bin/sleep"), ["30"], in: folder, timeout: 1)
+        try check(slow.status != 0 && Date().timeIntervalSince(started) < 10, "a command that runs too long is stopped: \(slow.stderr)")
+
+        // Shortcuts: the list, and a missing shortcut.
+        let names = await IntegrationRunner.shortcutNames()
+        out("shortcuts: \(names.count) found")
+        var shortcut = Integration(kind: .shortcut)
+        shortcut.shortcut = "Minutes self-test \(UUID().uuidString.prefix(6))"
+        let missing = await IntegrationRunner.send(meeting, folder: nil, via: shortcut, trigger: .test)
+        try check(!missing.ok, "a missing Shortcut fails: \(missing.detail.prefix(120))")
+
+        // The sent log survives a save.
+        var logged = meeting
+        logged.sends = [SendRecord(integrationID: hook.id, name: "Zapier", automatic: true, ok: false, detail: "401")]
+        logged.keepPrivate = true
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let back = try decoder.decode(Meeting.self, from: encoder.encode(logged))
+        try check(back.sends.map(\.name) == ["Zapier"] && back.sends.first?.ok == false && back.sends.first?.automatic == true
+                  && back.sends.first?.integrationID == hook.id && back.keepPrivate, "sent log and keepPrivate saved")
+        let old = try decoder.decode(Meeting.self, from: Data(#"{"title":"Old","sends":[{"name":"x"}]}"#.utf8))
+        try check(old.sends.count == 1 && !old.keepPrivate, "old or partial sent logs still load")
+        let settings = try JSONDecoder().decode([Integration].self, from: Data(#"[{"kind":"carrier-pigeon","name":"x"},{"kind":"command"}]"#.utf8))
+        try check(settings.map(\.kind) == [.webhook, .command], "unknown integration kinds load as webhooks")
+    }
+
+    /// The MCP server as agents use it: this binary started with --mcp on a
+    /// throwaway meetings folder, spoken to over stdin/stdout, in both the
+    /// older (initialize) and stateless (2026-07-28) protocol.
+    static func mcpTest() async throws {
+        func check(_ ok: Bool, _ what: String) throws {
+            out((ok ? "ok    " : "FAIL  ") + what)
+            if !ok { throw IntegrationRunner.Failure(what) }
+        }
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("minutes-mcp-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let meetings = root.appendingPathComponent("Meetings")
+        try FileManager.default.createDirectory(at: meetings, withIntermediateDirectories: true)
+        let paths = AgentPaths(meetings: meetings, data: root)
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        func save(_ m: Meeting, modified: Date) throws {
+            let folder = meetings.appendingPathComponent(m.id.uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let file = folder.appendingPathComponent("meeting.json")
+            try encoder.encode(m).write(to: file)
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: file.path)
+        }
+        let day: TimeInterval = 86_400
+        var old = MeetingPayload.sample
+        old.id = UUID()
+        old.title = "Budget review"
+        old.createdAt = Date().addingTimeInterval(-30 * day)
+        old.attendees = ["Dana Ortiz"]
+        old.voices = [Voice(id: 1, name: "Dana Ortiz")]
+        old.transcript = [TranscriptSegment(speaker: .them, start: 4, end: 9, text: "The budget for Q3 is tight.", voice: 1),
+                          TranscriptSegment(speaker: .me, start: 10, end: 12, text: "Then we cut the offsite.")]
+        old.enhancedNotes = "## Summary\n\nWe went over the Q3 budget.\n\n## Action Items\n\n- [ ] Dana: send the budget sheet\n- [x] Me: cancel the offsite"
+        var recent = MeetingPayload.sample
+        recent.id = UUID()
+        recent.title = "Pricing sync"
+        recent.createdAt = Date().addingTimeInterval(-1 * day)
+        recent.enhancedNotes = "## Summary\n\nPricing goes up in March.\n\n## Next Steps\n\n- [ ] Sarah: draft the pricing page"
+        var secret = MeetingPayload.sample
+        secret.id = UUID()
+        secret.title = "Private one-on-one"
+        secret.createdAt = Date().addingTimeInterval(-2 * day)
+        secret.keepPrivate = true
+        var live = MeetingPayload.sample
+        live.id = UUID()
+        live.title = "Live standup"
+        live.createdAt = Date().addingTimeInterval(-600)
+        live.enhancedNotes = nil
+        try save(old, modified: old.createdAt)
+        try save(recent, modified: recent.createdAt.addingTimeInterval(3600))
+        try save(secret, modified: secret.createdAt)
+        try save(live, modified: Date())
+        // The app is "recording" the live one (our own pid stands in for the app's).
+        AgentStatus(recording: live.id).write(paths)
+
+        let client = try MCPTestClient(folder: root)
+        defer { client.stop() }
+
+        // Older protocol: initialize first.
+        let hello = try client.request("initialize", ["protocolVersion": "2025-06-18", "capabilities": [:],
+                                                      "clientInfo": ["name": "selftest-legacy", "version": "1.0"]])
+        let helloResult = hello["result"] as? [String: Any] ?? [:]
+        try check(helloResult["protocolVersion"] as? String == "2025-06-18", "initialize agrees on 2025-06-18")
+        try check((helloResult["serverInfo"] as? [String: Any])?["name"] as? String == "minutes", "server name")
+        try check(helloResult["instructions"] as? String != nil, "instructions")
+        client.notify("notifications/initialized")
+        let unknownVersion = try client.request("initialize", ["protocolVersion": "1999-01-01", "capabilities": [:], "clientInfo": ["name": "selftest-legacy"]])
+        try check((unknownVersion["result"] as? [String: Any])?["protocolVersion"] as? String == MCPServer.legacyVersions[0],
+                  "an unknown version gets the newest older one")
+
+        let list = try client.request("tools/list", [:])
+        let tools = ((list["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
+        let names = tools.compactMap { $0["name"] as? String }
+        try check(names.count == 7, "7 tools: \(names.joined(separator: ", "))")
+        try check(tools.allSatisfy { ($0["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool == true }, "every tool is read-only")
+
+        func call(_ tool: String, _ args: [String: Any] = [:], meta: [String: Any]? = nil) throws -> (body: [String: Any], text: String, error: Bool) {
+            var params: [String: Any] = ["name": tool, "arguments": args]
+            if let meta { params["_meta"] = meta }
+            let reply = try client.request("tools/call", params)
+            let result = reply["result"] as? [String: Any] ?? [:]
+            let text = ((result["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+            return (result["structuredContent"] as? [String: Any] ?? [:], text, result["isError"] as? Bool ?? false)
+        }
+
+        let all = try call("list_meetings")
+        let listed = (all.body["meetings"] as? [[String: Any]] ?? []).compactMap { $0["title"] as? String }
+        try check(listed == ["Live standup", "Pricing sync", "Budget review"], "list_meetings, newest first, no private one: \(listed)")
+        let states = (all.body["meetings"] as? [[String: Any]] ?? []).compactMap { $0["status"] as? String }
+        try check(states == ["recording", "ready", "ready"], "statuses \(states)")
+        let budgetRow = (all.body["meetings"] as? [[String: Any]] ?? []).last ?? [:]
+        try check(budgetRow["summary"] as? String == "We went over the Q3 budget." && budgetRow["actionItems"] as? Int == 2,
+                  "summary line and action item count: \(budgetRow["summary"] ?? "")")
+        let byPerson = try call("list_meetings", ["person": "dana"])
+        try check((byPerson.body["meetings"] as? [Any])?.count == 1, "list_meetings by person")
+        let byWords = try call("list_meetings", ["query": "offsite budget"])
+        try check((byWords.body["meetings"] as? [[String: Any]])?.first?["title"] as? String == "Budget review", "list_meetings by words")
+        let paged = try call("list_meetings", ["limit": 2])
+        try check(paged.body["nextOffset"] as? Int == 2, "paging")
+        let badDate = try call("list_meetings", ["since": "last tuesday-ish"])
+        try check(badDate.error && badDate.text.contains("ISO 8601"), "a date it can't read is explained")
+        let lastWeek = try call("list_meetings", ["since": "7d"])
+        try check((lastWeek.body["meetings"] as? [Any])?.count == 2, "since 7d")
+
+        let meeting = try call("get_meeting", ["id": old.id.uuidString])
+        try check(!meeting.error && meeting.text.contains("# Budget review") && meeting.text.contains("The budget for Q3 is tight.")
+                  && meeting.text.contains("**Dana Ortiz**") && meeting.text.contains(MeetingPayload.notice),
+                  "get_meeting as Markdown with names and the notice")
+        let notesOnly = try call("get_meeting", ["id": old.id.uuidString, "parts": ["notes"]])
+        try check(!notesOnly.text.contains("The budget for Q3 is tight."), "get_meeting with only the notes")
+        let asJSON = try call("get_meeting", ["id": old.id.uuidString, "format": "json"])
+        try check(((asJSON.body["meeting"] as? [String: Any])?["actionItems"] as? [Any])?.count == 2 && asJSON.body["trigger"] as? String == "agent",
+                  "get_meeting as JSON")
+        let livePart = try call("get_meeting", ["id": live.id.uuidString])
+        try check(livePart.text.contains("being recorded now"), "get_meeting on the meeting being recorded")
+        let hidden = try call("get_meeting", ["id": secret.id.uuidString])
+        try check(hidden.error, "a private meeting can't be read")
+        let cut = try call("get_meeting", ["id": old.id.uuidString, "max_transcript_chars": 1000, "parts": ["transcript"]])
+        try check(!cut.error, "max_transcript_chars")
+
+        let found = try call("search", ["query": "budget"])
+        let places = (found.body["hits"] as? [[String: Any]] ?? []).compactMap { $0["in"] as? String }
+        try check(places.contains("transcript") && places.contains("notes") && places.contains("title"), "search finds title, notes and transcript: \(places)")
+        let line = (found.body["hits"] as? [[String: Any]] ?? []).first { $0["in"] as? String == "transcript" } ?? [:]
+        try check(line["speaker"] as? String == "Dana Ortiz" && line["at"] as? String == "00:04", "a transcript hit has speaker and time")
+        let nothing = try call("search", ["query": "one-on-one"])
+        try check(nothing.body["total"] as? Int == 0, "search never finds a private meeting")
+
+        let actions = try call("list_action_items")
+        let open = (actions.body["actionItems"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }
+        try check(open == ["Sarah: draft the pricing page", "Dana: send the budget sheet"], "open action items, newest meeting first: \(open)")
+        let danas = try call("list_action_items", ["person": "Dana", "include_done": true])
+        try check((danas.body["actionItems"] as? [Any])?.count == 1, "action items for a person")
+
+        let people = try call("list_people")
+        let peopleNames = (people.body["people"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+        try check(peopleNames.contains("Dana Ortiz") && peopleNames.contains("Sarah Chen"), "list_people: \(peopleNames)")
+        let status = try call("recording_status")
+        try check((status.body["recording"] as? [String: Any])?["title"] as? String == "Live standup", "recording_status")
+
+        // What's new: remembered per agent.
+        func titles(_ r: (body: [String: Any], text: String, error: Bool)) -> [String] {
+            (r.body["meetings"] as? [[String: Any]] ?? []).compactMap { $0["title"] as? String }
+        }
+        let first = try call("get_new_meetings", ["detail": "notes"])
+        try check(titles(first) == ["Pricing sync"], "first get_new_meetings: the last 7 days, ready only: \(titles(first))")
+        try check(((first.body["pending"] as? [[String: Any]])?.first?["title"] as? String) == "Live standup", "the recording one is pending")
+        try check((first.body["meetings"] as? [[String: Any]])?.first?["notes"] as? String != nil, "detail=notes adds the notes")
+        try check(titles(try call("get_new_meetings")).isEmpty, "asking again: nothing new")
+        try save(recent, modified: Date())
+        let peeked = try call("get_new_meetings", ["peek": true])
+        try check(titles(peeked) == ["Pricing sync"] && (peeked.body["meetings"] as? [[String: Any]])?.first?["change"] as? String == "updated",
+                  "a changed meeting comes back as updated (peek)")
+        try check(titles(try call("get_new_meetings")) == ["Pricing sync"], "peek didn't mark it")
+        try check(titles(try call("get_new_meetings")).isEmpty, "now it's marked")
+        let mine = try call("get_new_meetings", ["since": AgentLibrary.iso(Date().addingTimeInterval(-60 * day))])
+        try check(titles(mine) == ["Budget review", "Pricing sync"] && mine.body["remembered"] as? Bool == false,
+                  "since: the agent keeps track itself, oldest change first: \(titles(mine))")
+        // The recording ends: it turns up.
+        AgentStatus(recording: nil).write(paths)
+        try save(live, modified: Date())
+        try check(titles(try call("get_new_meetings")) == ["Live standup"], "a finished recording turns up")
+
+        // Stateless protocol (2026-07-28) on the same connection.
+        let modernMeta: [String: Any] = ["io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                         "io.modelcontextprotocol/clientInfo": ["name": "selftest-modern", "version": "2"],
+                                         "io.modelcontextprotocol/clientCapabilities": [:]]
+        let discover = try client.request("server/discover", ["_meta": modernMeta])
+        let found2 = discover["result"] as? [String: Any] ?? [:]
+        try check((found2["supportedVersions"] as? [String]) == MCPServer.modernVersions && found2["resultType"] as? String == "complete"
+                  && found2["ttlMs"] != nil && found2["cacheScope"] as? String == "public", "server/discover")
+        let modernList = try client.request("tools/list", ["_meta": modernMeta])
+        try check((modernList["result"] as? [String: Any])?["resultType"] as? String == "complete", "tools/list (stateless) has resultType")
+        let modernCall = try client.request("tools/call", ["name": "list_meetings", "arguments": ["limit": 1], "_meta": modernMeta])
+        let modernResult = modernCall["result"] as? [String: Any] ?? [:]
+        try check(modernResult["resultType"] as? String == "complete"
+                  && ((modernResult["_meta"] as? [String: Any])?["io.modelcontextprotocol/serverInfo"] as? [String: Any])?["name"] as? String == "minutes",
+                  "tools/call (stateless) with serverInfo")
+        var badMeta = modernMeta
+        badMeta["io.modelcontextprotocol/protocolVersion"] = "1900-01-01"
+        let unsupported = try client.request("tools/list", ["_meta": badMeta])
+        try check((unsupported["error"] as? [String: Any])?["code"] as? Int == -32022, "an unsupported version: -32022")
+        let missing = try client.request("nope/nothing", [:])
+        try check((missing["error"] as? [String: Any])?["code"] as? Int == -32601, "unknown method: -32601")
+        let unknownTool = try client.request("tools/call", ["name": "delete_everything", "arguments": [:]])
+        try check((unknownTool["error"] as? [String: Any])?["code"] as? Int == -32602, "unknown tool: -32602")
+        let garbage = try client.raw("this is not json")
+        try check((garbage["error"] as? [String: Any])?["code"] as? Int == -32700, "garbage: -32700")
+
+        // The ledger: both agents, their requests and the log; blocking.
+        let ledger = AgentLedger.read(paths)
+        try check(ledger.clients["selftest-legacy"]?.requests ?? 0 > 10 && ledger.clients["selftest-modern"] != nil,
+                  "the ledger knows both agents: \(ledger.clients.keys.sorted())")
+        try check(ledger.log.contains { $0.tool == "get_meeting" && $0.meetings == [old.id.uuidString] }, "the access log names what was read")
+        AgentLedger.update(paths) { $0.clients["selftest-legacy"]?.blocked = true }
+        let blocked = try call("list_meetings")
+        try check(blocked.error && blocked.text.contains("blocked"), "a blocked agent gets nothing")
+        let other = try call("list_meetings", meta: modernMeta)
+        try check(!other.error, "other agents still can")
+
+        // Access off: nothing at all.
+        let off = try MCPTestClient(folder: root, environment: ["MINUTES_MCP_TEST_ACCESS": "0"])
+        defer { off.stop() }
+        _ = try off.request("initialize", ["protocolVersion": "2025-11-25", "capabilities": [:], "clientInfo": ["name": "x"]])
+        let refused = try off.request("tools/call", ["name": "list_meetings", "arguments": [:]])
+        let refusedResult = refused["result"] as? [String: Any] ?? [:]
+        try check(refusedResult["isError"] as? Bool == true, "with access off, tools refuse")
+        // Transcripts off: notes yes, transcript no.
+        let noTranscripts = try MCPTestClient(folder: root, environment: ["MINUTES_MCP_TEST_TRANSCRIPTS": "0"])
+        defer { noTranscripts.stop() }
+        _ = try noTranscripts.request("initialize", ["protocolVersion": "2025-11-25", "capabilities": [:], "clientInfo": ["name": "y"]])
+        let notesNoLines = try noTranscripts.request("tools/call", ["name": "get_meeting", "arguments": ["id": old.id.uuidString]])
+        let notesText = (((notesNoLines["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+        try check(notesText.contains("Q3 budget") && !notesText.contains("The budget for Q3 is tight."), "with transcripts off, get_meeting has notes only")
+
+        // Connecting agent apps: their other settings are kept.
+        let config = root.appendingPathComponent("claude_desktop_config.json")
+        try Data(#"{"mcpServers":{"other":{"command":"/bin/echo"}},"theme":"dark"}"#.utf8).write(to: config)
+        try AgentSetup.connect(.claudeDesktop, file: config)
+        try check(AgentSetup.isConnected(.claudeDesktop, file: config), "connect: Minutes is in the config")
+        let written = try JSONSerialization.jsonObject(with: Data(contentsOf: config)) as? [String: Any] ?? [:]
+        try check(written["theme"] as? String == "dark" && (written["mcpServers"] as? [String: Any])?["other"] != nil, "connect keeps the rest")
+        try check(FileManager.default.fileExists(atPath: config.path + ".before-minutes"), "connect keeps a copy of the file as it was")
+        try AgentSetup.disconnect(.claudeDesktop, file: config)
+        let after = try JSONSerialization.jsonObject(with: Data(contentsOf: config)) as? [String: Any] ?? [:]
+        try check(!AgentSetup.isConnected(.claudeDesktop, file: config) && (after["mcpServers"] as? [String: Any])?["other"] != nil,
+                  "disconnect removes only Minutes")
+        try Data("{ not json".utf8).write(to: config)
+        try check((try? AgentSetup.connect(.claudeDesktop, file: config)) == nil
+                  && String(decoding: try Data(contentsOf: config), as: UTF8.self) == "{ not json", "a config it can't read is left alone")
+        out("claude code: " + AgentSetup.snippet(.claudeCode))
+    }
+
+    /// Settings › Integrations and the Send sheet, light and dark, with
+    /// made-up integrations (nothing saved).
+    @MainActor static func integrationsRender(_ dir: String) async throws {
+        guard let app = AppModel.shared else { throw LLMError.notConfigured("No app model") }
+        let folder = URL(fileURLWithPath: dir, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var zap = Integration(kind: .webhook)
+        zap.name = "Zapier → Slack"
+        zap.url = "https://hooks.zapier.com/hooks/catch/123/abc"
+        zap.headerName = "Authorization"
+        zap.automatic = true
+        var claude = Integration(kind: .command)
+        claude.name = "Claude follow-up email"
+        claude.command = "claude -p \"Draft a follow-up email from these notes\""
+        claude.format = .markdown
+        claude.content.transcript = true
+        claude.instructions = "Draft a follow-up email to everyone who attended."
+        var shortcut = Integration(kind: .shortcut)
+        shortcut.shortcut = "Ask ChatGPT"
+        shortcut.format = .markdown
+        let saved = app.integrations
+        app.integrations = IntegrationStore(preview: [claude, zap, shortcut])
+        defer { app.integrations = saved }
+
+        func draw<V: View>(_ view: V, size: CGSize, dark: Bool, _ name: String) async throws {
+            let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -6000, y: -6000), size: size),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let host = NSHostingView(rootView: view.environment(app).background(Color(nsColor: .windowBackgroundColor)))
+            host.frame = NSRect(origin: .zero, size: size)
+            window.contentView = host
+            window.orderFrontRegardless()
+            try await Task.sleep(for: .milliseconds(1200))
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+                throw LLMError.notConfigured("Couldn't draw \(name)")
+            }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            guard let png = rep.representation(using: .png, properties: [:]) else { return }
+            try png.write(to: folder.appendingPathComponent(name))
+            window.orderOut(nil)
+            out("wrote \(name)")
+        }
+
+        for dark in [false, true] {
+            let suffix = dark ? "-dark" : ""
+            try await draw(IntegrationsSettingsView(), size: CGSize(width: 760, height: 900), dark: dark, "integrations-settings\(suffix).png")
+            try await draw(AgentsSettingsView(), size: CGSize(width: 760, height: 760), dark: dark, "agents-settings\(suffix).png")
+            try await draw(SendMeetingSheet(meetingID: UUID(), integrationID: claude.id, previewMeeting: MeetingPayload.sample),
+                           size: CGSize(width: 520, height: 420), dark: dark, "send-sheet\(suffix).png")
+        }
+    }
+
     @MainActor static func calendarNotesTest() throws {
         var failures: [String] = []
         func check(_ name: String, _ ok: Bool, _ detail: String = "") {
@@ -1369,5 +1798,161 @@ private final class ProgressPrinter {
         guard step != last else { return }
         last = step
         SelfTest.out("progress \(step * 10)%")
+    }
+}
+
+
+// MARK: - A tiny HTTP server for the integrations test
+
+/// Accepts POSTs on 127.0.0.1 and answers each with `reply`.
+final class LocalHTTPServer: @unchecked Sendable {
+    struct Status { var code: Int }
+
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "selftest.http")
+    private let reply: String
+    private let lock = NSLock()
+    private var received: [String] = []
+    private var status = Status(code: 200)
+    private(set) var port: UInt16 = 0
+
+    var requests: [String] { lock.withLock { received } }
+    var nextStatus: Status {
+        get { lock.withLock { status } }
+        set { lock.withLock { status = newValue } }
+    }
+
+    private init(reply: String) throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+        self.reply = reply
+    }
+
+    static func start(reply: String) async throws -> LocalHTTPServer {
+        let server = try LocalHTTPServer(reply: reply)
+        server.listener.newConnectionHandler = { [server] connection in
+            connection.start(queue: server.queue)
+            server.read(connection, Data())
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            // Called on the server's queue, one state at a time.
+            server.listener.stateUpdateHandler = { [server] state in
+                guard server.port == 0 else { return }
+                switch state {
+                case .ready:
+                    server.port = server.listener.port?.rawValue ?? 1
+                    continuation.resume()
+                case .failed(let error):
+                    server.port = 1
+                    continuation.resume(throwing: error)
+                default: break
+                }
+            }
+            server.listener.start(queue: server.queue)
+        }
+        return server
+    }
+
+    func stop() { listener.cancel() }
+
+    private func read(_ connection: NWConnection, _ buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [self] data, _, done, error in
+            var buffer = buffer
+            if let data { buffer.append(data) }
+            let text = String(decoding: buffer, as: UTF8.self)
+            if let headerEnd = text.range(of: "\r\n\r\n") {
+                let headers = text[..<headerEnd.lowerBound].lowercased()
+                let length = headers.components(separatedBy: "\r\n")
+                    .first { $0.hasPrefix("content-length:") }
+                    .flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) } ?? 0
+                let headerBytes = text[..<headerEnd.upperBound].utf8.count
+                if buffer.count >= headerBytes + length {
+                    lock.withLock { received.append(text) }
+                    let code = nextStatus.code
+                    let response = "HTTP/1.1 \(code) \(code == 200 ? "OK" : "Error")\r\nContent-Type: application/json\r\nContent-Length: \(reply.utf8.count)\r\nConnection: close\r\n\r\n\(reply)"
+                    connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                    return
+                }
+            }
+            if done || error != nil {
+                connection.cancel()
+                return
+            }
+            read(connection, buffer)
+        }
+    }
+}
+
+
+// MARK: - An MCP client for the MCP test
+
+/// Starts this binary with --mcp on a throwaway folder and talks to it a line
+/// at a time.
+final class MCPTestClient: @unchecked Sendable {
+    private let process = Process()
+    private let input = Pipe(), output = Pipe()
+    private let lock = NSCondition()
+    private var lines: [String] = []
+    private var buffer = Data()
+    private var nextID = 1
+
+    init(folder: URL, environment extra: [String: String] = [:]) throws {
+        process.executableURL = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0])
+        process.arguments = ["--mcp"]
+        var env = ProcessInfo.processInfo.environment
+        env["MINUTES_MCP_TEST"] = folder.path
+        for (k, v) in extra { env[k] = v }
+        process.environment = env
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            guard let self else { return }
+            let data = handle.availableData
+            self.lock.lock()
+            self.buffer.append(data)
+            while let newline = self.buffer.firstIndex(of: 0x0A) {
+                self.lines.append(String(decoding: self.buffer[self.buffer.startIndex..<newline], as: UTF8.self))
+                self.buffer.removeSubrange(self.buffer.startIndex...newline)
+            }
+            self.lock.signal()
+            self.lock.unlock()
+        }
+        try process.run()
+    }
+
+    func request(_ method: String, _ params: [String: Any]) throws -> [String: Any] {
+        let id = nextID
+        nextID += 1
+        let message: [String: Any] = ["jsonrpc": "2.0", "id": id, "method": method, "params": params]
+        let data = try JSONSerialization.data(withJSONObject: message)
+        return try raw(String(decoding: data, as: UTF8.self))
+    }
+
+    func notify(_ method: String) {
+        input.fileHandleForWriting.write(Data("{\"jsonrpc\":\"2.0\",\"method\":\"\(method)\"}\n".utf8))
+    }
+
+    /// Sends a line and waits for the next reply.
+    func raw(_ line: String) throws -> [String: Any] {
+        input.fileHandleForWriting.write(Data((line + "\n").utf8))
+        lock.lock()
+        defer { lock.unlock() }
+        let deadline = Date().addingTimeInterval(15)
+        while lines.isEmpty {
+            guard lock.wait(until: deadline) else { throw IntegrationRunner.Failure("No answer from the MCP server to: \(line.prefix(80))") }
+        }
+        let reply = lines.removeFirst()
+        guard let object = try JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any] else {
+            throw IntegrationRunner.Failure("Not JSON: \(reply.prefix(200))")
+        }
+        return object
+    }
+
+    func stop() {
+        try? input.fileHandleForWriting.close()
+        process.waitUntilExit()
+        output.fileHandleForReading.readabilityHandler = nil
     }
 }

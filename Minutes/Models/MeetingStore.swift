@@ -53,7 +53,7 @@ final class MeetingStore {
 
     /// The folder chosen in Settings, or the default. A chosen folder that's
     /// missing isn't recreated (it may be on a drive that isn't connected).
-    private static func configuredRoot() -> (url: URL, problem: String?) {
+    static func configuredRoot() -> (url: URL, problem: String?) {
         let path = UserDefaults.standard.string(forKey: AppSettings.Key.meetingsFolder)?.trimmed ?? ""
         guard !path.isEmpty else { return (defaultRoot, nil) }
         let url = URL(fileURLWithPath: path, isDirectory: true)

@@ -17,11 +17,16 @@ final class AppModel {
     let detector = CallDetector()
     let meetingEnd = MeetingEndMonitor()
     let dictation = DictationController()
+    /// A `var` only so a self-test can draw Settings with made-up integrations.
+    var integrations = IntegrationStore()
     var alertMessage: String?
     /// The alert's title; nil means "Something went wrong".
     var alertTitle: String?
 
     @ObservationIgnored private var keepLoadedObserver: NSObjectProtocol?
+    /// Recordings still being finished (speakers, notes, sending), for agents.
+    private var finishing: Set<UUID> = []
+    @ObservationIgnored private var agentStatusTask: Task<Void, Never>?
 
     /// Set by the main window so notifications and the menu bar can reopen it.
     @ObservationIgnored var openMainWindow: (() -> Void)?
@@ -45,6 +50,7 @@ final class AppModel {
             dictation.activate()
             // Load a kept model now, and follow the setting from here on.
             MLXUsage.applyKeepLoaded()
+            startAgentStatus()
             keepLoadedObserver = NotificationCenter.default.addObserver(
                 forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
                     MainActor.assumeIsolated { MLXUsage.applyKeepLoaded() }
@@ -126,14 +132,39 @@ final class AppModel {
 
     /// Tells speakers apart, then writes the notes, so they can use the names.
     private func recordingFinished(_ recording: FinishedRecording) {
+        finishing.insert(recording.meetingID)
         Task {
+            defer { finishing.remove(recording.meetingID) }
             await notes.separateSpeakers(after: recording, store: store, people: people)
             let id = recording.meetingID
             let settings = AppSettings.current
-            guard settings.autoEnhance, settings.llmConfigured,
-                  let meeting = store[id], !meeting.transcript.isEmpty else { return }
-            await notes.enhance(id, store: store)
-            await addNotesToCalendarAutomatically(id)
+            if settings.autoEnhance, settings.llmConfigured,
+               let meeting = store[id], !meeting.transcript.isEmpty {
+                await notes.enhance(id, store: store)
+                await addNotesToCalendarAutomatically(id)
+            }
+            await sendAutomatically(id)
+        }
+    }
+
+    // MARK: AI agents
+
+    /// Keeps AgentStatus.json (read by `Minutes --mcp`) up to date: what's
+    /// recording and what's still being written up, so agents wait for it.
+    private func startAgentStatus() {
+        agentStatusTask = Task { [weak self] in
+            var last: AgentStatus?
+            while !Task.isCancelled {
+                guard let self else { return }
+                let recording = self.recorder.isBusy ? self.recorder.meetingID : nil
+                let busy = self.finishing.union(self.notes.enhancing).union(self.notes.transcribing.keys)
+                let status = AgentStatus(recording: recording, processing: busy.sorted { $0.uuidString < $1.uuidString })
+                if status != last {
+                    status.write(AgentPaths.app)
+                    last = status
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
     }
 
@@ -255,6 +286,48 @@ final class AppModel {
         }
         let plan = calendar.notesPlan(for: meeting)
         addNotesToCalendar(id, newEvent: plan.eventTitle == nil, quietly: true)
+    }
+
+    // MARK: Integrations
+
+    /// Meetings being sent, by meeting and integration ("<meeting>/<integration>").
+    private(set) var sending: Set<String> = []
+
+    func isSending(_ meetingID: UUID, via integrationID: UUID) -> Bool {
+        sending.contains("\(meetingID)/\(integrationID)")
+    }
+
+    /// Sends a meeting to an integration and keeps a record of it with the
+    /// meeting. `content` and `instructions` override the integration's own,
+    /// for this send only.
+    @discardableResult
+    func send(_ meetingID: UUID, via integrationID: UUID, content: Integration.Content? = nil,
+              instructions: String? = nil, automatic: Bool = false) async -> SendRecord? {
+        guard let meeting = store[meetingID], let integration = integrations[integrationID] else { return nil }
+        let key = "\(meetingID)/\(integrationID)"
+        guard !sending.contains(key) else { return nil }
+        sending.insert(key)
+        defer { sending.remove(key) }
+        let outcome = await IntegrationRunner.send(meeting, folder: store.folder(for: meetingID), via: integration,
+                                                   content: content, instructions: instructions,
+                                                   trigger: automatic ? .automatic : .manual)
+        let record = SendRecord(integrationID: integrationID, name: integration.displayName,
+                                automatic: automatic, ok: outcome.ok, detail: outcome.detail)
+        store.mutate(meetingID) { $0.sends.append(record) }
+        store.saveNow(meetingID)
+        return record
+    }
+
+    /// When a recording ends (after its notes): to each integration set to
+    /// "Send after each meeting", unless the meeting is kept private. Failures
+    /// show as a notification and in the meeting's Send sheet.
+    private func sendAutomatically(_ id: UUID) async {
+        guard let meeting = store[id], !meeting.keepPrivate, !meeting.transcript.isEmpty else { return }
+        for integration in integrations.automatic where MeetingPayload.hasContent(meeting, integration.content) {
+            guard let record = await send(id, via: integration.id, automatic: true), !record.ok else { continue }
+            Notifier.shared.post(title: "Couldn't send “\(meeting.displayTitle)” to \(integration.displayName)",
+                                 body: record.detail)
+        }
     }
 
     private func showAlert(_ title: String, _ message: String) {
