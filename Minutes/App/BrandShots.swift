@@ -7,12 +7,58 @@ import AppKit
 /// window-like frame. Run: Minutes --selftest-brand-shots docs/images
 @MainActor
 enum BrandShots {
-    static func render(to directory: URL) throws {
+    static func render(to directory: URL) async throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let meeting = sampleMeeting()
         try save(NotesShot(meeting: meeting), to: directory.appendingPathComponent("notes.png"))
         try save(TranscriptShot(meeting: meeting), to: directory.appendingPathComponent("transcript.png"))
         try save(DictationShot(), to: directory.appendingPathComponent("dictation.png"))
+        try save(MinShot(), to: directory.appendingPathComponent("min.png"))
+
+        // The welcome guide has AppKit controls, which ImageRenderer can't
+        // draw, so it's drawn in an offscreen window first. The real window
+        // keeps 32 pt for its hidden title bar; the backgrounds run up behind it.
+        let size = CGSize(width: OnboardingView.size.width, height: OnboardingView.size.height + 32)
+        // A made-up name rather than this Mac's user.
+        let suite = "com.devenio.Minutes.brand-shots"
+        let sample = UserDefaults(suiteName: suite) ?? .standard
+        sample.set("Alex Rivera", forKey: AppSettings.Key.userName)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let guide = try await capture(
+            OnboardingView(guide: Onboarding(step: .welcome, preview: true))
+                .safeAreaPadding(.top, 32)
+                .defaultAppStorage(sample)
+                .environment(\.appearsActive, true),
+            size: size)
+        try save(Stage { WindowFrame(width: size.width, height: size.height, titleBar: false) { Image(nsImage: guide) } },
+                 to: directory.appendingPathComponent("welcome.png"))
+    }
+
+    /// Draws a view in an offscreen window, the way a window shows it.
+    private static func capture(_ view: some View, size: CGSize) async throws -> NSImage {
+        guard let app = AppModel.shared else { throw LLMError.notConfigured("No app model") }
+        let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -6000, y: -6000), size: size),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        let host = NSHostingView(rootView: view.environment(app))
+        host.frame = NSRect(origin: .zero, size: size)
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(1200))
+        // At 2x, whatever the screen.
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 2,
+                                         pixelsHigh: Int(size.height) * 2, bitsPerSample: 8, samplesPerPixel: 4,
+                                         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0) else {
+            throw LLMError.notConfigured("Couldn't draw the welcome guide")
+        }
+        rep.size = size
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let image = NSImage(size: size)
+        image.addRepresentation(rep)
+        return image
     }
 
     private static func save(_ view: some View, to url: URL) throws {
@@ -74,24 +120,25 @@ enum BrandShots {
 
 // MARK: - Frames
 
-/// A light macOS-style window with traffic lights.
+/// A light macOS-style window with traffic lights: above the content, or
+/// over it for a window whose title bar is hidden.
 private struct WindowFrame<Content: View>: View {
     let width: CGFloat
     let height: CGFloat
+    var titleBar = true
     @ViewBuilder let content: Content
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                ForEach([Color(red: 1, green: 0.37, blue: 0.34), Color(red: 1, green: 0.74, blue: 0.18),
-                         Color(red: 0.16, green: 0.78, blue: 0.25)], id: \.self) { color in
-                    Circle().fill(color).frame(width: 12, height: 12)
-                }
-                Spacer()
+            if titleBar {
+                lights.frame(height: 38)
             }
-            .padding(.horizontal, 16)
-            .frame(height: 38)
             content
+        }
+        .overlay(alignment: .topLeading) {
+            if !titleBar {
+                lights.frame(height: 32)
+            }
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -101,6 +148,19 @@ private struct WindowFrame<Content: View>: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(Color.white)
                 .shadow(color: .black.opacity(0.16), radius: 30, y: 14))
+    }
+}
+
+extension WindowFrame {
+    private var lights: some View {
+        HStack(spacing: 8) {
+            ForEach([Color(red: 1, green: 0.37, blue: 0.34), Color(red: 1, green: 0.74, blue: 0.18),
+                     Color(red: 0.16, green: 0.78, blue: 0.25)], id: \.self) { color in
+                Circle().fill(color).frame(width: 12, height: 12)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
     }
 }
 
@@ -122,7 +182,7 @@ private struct NotesShot: View {
 
     var body: some View {
         Stage {
-            WindowFrame(width: 1180, height: 760) {
+            WindowFrame(width: 1180, height: 900) {
                 HStack(spacing: 0) {
                     sidebar
                     Divider()
@@ -179,9 +239,9 @@ private struct NotesShot: View {
 
     private var detail: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(meeting.title).font(.system(size: 26, weight: .bold))
-                HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(meeting.title).font(.display(30))
+                HStack(spacing: 18) {
                     Label(meeting.createdAt.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
                     Label(Fmt.duration(meeting.duration), systemImage: "clock")
                     Label(meeting.attendees.joined(separator: ", "), systemImage: "person.2")
@@ -189,9 +249,9 @@ private struct NotesShot: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 32)
-            .padding(.top, 14)
-            .padding(.bottom, 12)
+            .padding(.horizontal, Reading.margin)
+            .padding(.top, 18)
+            .padding(.bottom, 20)
             Divider()
             HStack(spacing: 0) {
                 ForEach(["Notes", "My Notes", "Transcript"], id: \.self) { tab in
@@ -206,10 +266,11 @@ private struct NotesShot: View {
             .padding(2)
             .background(.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 12)
+            .padding(.top, 18)
+            .padding(.bottom, 24)
             MarkdownView(text: meeting.enhancedNotes ?? "")
-                .padding(.horizontal, 40)
-                .frame(maxWidth: 760, alignment: .leading)
+                .padding(.horizontal, Reading.margin)
+                .frame(maxWidth: Reading.width, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Spacer(minLength: 0)
         }
@@ -221,8 +282,8 @@ private struct TranscriptShot: View {
 
     var body: some View {
         Stage {
-            WindowFrame(width: 720, height: 540) {
-                VStack(alignment: .leading, spacing: 12) {
+            WindowFrame(width: 720, height: 580) {
+                VStack(alignment: .leading, spacing: 18) {
                     PeopleStrip(meeting: meeting)
                         .padding(.bottom, 4)
                     ForEach(meeting.transcript) { segment in
@@ -232,11 +293,36 @@ private struct TranscriptShot: View {
                     }
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 4)
+                .padding(.horizontal, 28)
+                .padding(.top, 8)
                 .background(Color.secondary.opacity(0.05))
             }
         }
+    }
+}
+
+/// Min through a meeting, for the README.
+private struct MinShot: View {
+    private let moments: [(Min.Pose, String, Double)] = [
+        (.wave, "Hello", 1.3), (.listen, "Listening", 1.71), (.think, "Thinking", 1.3),
+        (.write, "Writing", 2.1), (.celebrate, "Done!", 1.55),
+    ]
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(moments, id: \.1) { pose, caption, t in
+                VStack(spacing: 4) {
+                    MinFigure(pose: pose, level: 0.55, thought: "text.bubble", t: t, size: 150)
+                        .frame(width: 170, height: 180)
+                    Text(caption)
+                        .font(.display(17, weight: .semibold))
+                        .foregroundStyle(Brand.ink)
+                }
+            }
+        }
+        .padding(.horizontal, 40)
+        .padding(.vertical, 32)
+        .background(Brand.paper)
     }
 }
 

@@ -13,6 +13,7 @@
 		15F095F204FC4D840FC45E30 /* LocalLLM.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE528EB4326DE9842080D416 /* LocalLLM.swift */; };
 		16140941D653B91E4A6E3383 /* TextInserter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C14888B8FA530894635AA90 /* TextInserter.swift */; };
 		1DE026F6EF4AD46C8E38D238 /* DictationRecognizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80DDB59B7F0921D0681A713F /* DictationRecognizer.swift */; };
+		1E222FC203BCD3175934F51B /* Min.swift in Sources */ = {isa = PBXBuildFile; fileRef = 011B15AA2C984F4A33607A91 /* Min.swift */; };
 		1FB7CB6FB72D1AEA5BD564F8 /* Tokenizers in Frameworks */ = {isa = PBXBuildFile; productRef = 692B2A10E54C4748FF240D33 /* Tokenizers */; };
 		2494DB9ED917B2732E2B4677 /* Transcription.swift in Sources */ = {isa = PBXBuildFile; fileRef = B144D7A092CB684E74E9AAE8 /* Transcription.swift */; };
 		25AF6EE2D0AD6D26895CB968 /* MLXFoundationModels in Frameworks */ = {isa = PBXBuildFile; productRef = 2CE186EF8538156BAB3C3F66 /* MLXFoundationModels */; };
@@ -25,6 +26,7 @@
 		462DC20193C0F49A7970A085 /* NotesEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A3A9E85C738A9AB0DA6339C /* NotesEngine.swift */; };
 		4AEF78AD4818EC0EC388CE30 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6731D8CE835137F686627D12 /* SettingsView.swift */; };
 		4C89DD444D47CFC4D4D0F430 /* MLXLLM in Frameworks */ = {isa = PBXBuildFile; productRef = D2B77A01451EAE764C0370CD /* MLXLLM */; };
+		53293D6F76758FF34CF263F8 /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1186D46DAF634F5E068DEF5E /* OnboardingView.swift */; };
 		541B6312EB838E0EC711D0AC /* LLMClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2335E9D46E57D4B99EF5034F /* LLMClient.swift */; };
 		5DBCB22A40EE9B54522E7330 /* HuggingFace in Frameworks */ = {isa = PBXBuildFile; productRef = 19729C4C2524C5D0E932C193 /* HuggingFace */; };
 		6369B51767D4363F41D9C904 /* MeetingFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFCE54D6DDB59507288EA99E /* MeetingFiles.swift */; };
@@ -56,8 +58,10 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		011B15AA2C984F4A33607A91 /* Min.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Min.swift; sourceTree = "<group>"; };
 		037F0C441196232EA83A4C10 /* People.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = People.swift; sourceTree = "<group>"; };
 		0CF06FEBEFEF32FD4A15D40B /* SelfTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelfTest.swift; sourceTree = "<group>"; };
+		1186D46DAF634F5E068DEF5E /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		1268F0E0D374F1EB6F9CACED /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		1D6CEA9F3DE79D25BA7B9410 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		2016C51974AE2A087E6081D2 /* Support.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Support.swift; sourceTree = "<group>"; };
@@ -145,6 +149,8 @@
 				4F2423138C8A7EEBBA6A5EF4 /* DictationSettingsView.swift */,
 				399DD184359598C32C0FF694 /* MarkdownView.swift */,
 				BB42D5C192B44285FEDD7387 /* MeetingDetailView.swift */,
+				011B15AA2C984F4A33607A91 /* Min.swift */,
+				1186D46DAF634F5E068DEF5E /* OnboardingView.swift */,
 				6731D8CE835137F686627D12 /* SettingsView.swift */,
 			);
 			path = Views;
@@ -378,11 +384,13 @@
 				A4D74263FA481ADBF7468AD1 /* MeetingDetailView.swift in Sources */,
 				6369B51767D4363F41D9C904 /* MeetingFiles.swift in Sources */,
 				A7ACA87EA076477338A6482E /* MeetingStore.swift in Sources */,
+				1E222FC203BCD3175934F51B /* Min.swift in Sources */,
 				DCE3B177DD1BA0539E0531BE /* MinutesApp.swift in Sources */,
 				E320C660946A6BE8F14D33D7 /* ModelManager.swift in Sources */,
 				462DC20193C0F49A7970A085 /* NotesEngine.swift in Sources */,
 				E9D6BAF75033C7FE33DD9FD1 /* NotesWriter.swift in Sources */,
 				2DF4F78D7E815F41156B04A9 /* Notifier.swift in Sources */,
+				53293D6F76758FF34CF263F8 /* OnboardingView.swift in Sources */,
 				68AB6FB88B06EDD44CC3E951 /* Parakeet.swift in Sources */,
 				91030C300A2033DFC996124C /* People.swift in Sources */,
 				D2D6E423C318E30D31421CFC /* Prompts.swift in Sources */,
@@ -414,8 +422,11 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.devenio.Minutes;
-				PRODUCT_NAME = Minutes;
+				MINUTES_APP_NAME = Minutes;
+				MINUTES_BUNDLE_ID = com.devenio.Minutes;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MINUTES_BUNDLE_ID)";
+				PRODUCT_MODULE_NAME = Minutes;
+				PRODUCT_NAME = "$(MINUTES_APP_NAME)";
 				SDKROOT = macosx;
 			};
 			name = Debug;
@@ -490,8 +501,11 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.devenio.Minutes;
-				PRODUCT_NAME = Minutes;
+				MINUTES_APP_NAME = Minutes;
+				MINUTES_BUNDLE_ID = com.devenio.Minutes;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MINUTES_BUNDLE_ID)";
+				PRODUCT_MODULE_NAME = Minutes;
+				PRODUCT_NAME = "$(MINUTES_APP_NAME)";
 				SDKROOT = macosx;
 			};
 			name = Release;

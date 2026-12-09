@@ -30,8 +30,7 @@ final class MeetingStore {
     /// False for stores on a throwaway folder (self-tests): they never touch settings.
     private let usesSettings: Bool
 
-    static let defaultRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Minutes/Meetings", isDirectory: true)
+    static let defaultRoot = AppFolder.data.appendingPathComponent("Meetings", isDirectory: true)
 
     var isDefaultFolder: Bool { rootURL.standardizedFileURL == Self.defaultRoot.standardizedFileURL }
 

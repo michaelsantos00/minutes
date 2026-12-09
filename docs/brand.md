@@ -18,6 +18,16 @@ The mark is a sound wave: seven rounded bars, the tallest just left of center, l
 
 Use the app icon at the sizes Apple already expects. Do not put words inside the rounded square, recolor the bars, or stretch the square into a rectangle.
 
+## Min
+
+![Min in five poses: waving hello, listening with headphones, thinking, writing, and celebrating](images/min.png)
+
+Min is the app's character: the tallest bar of the mark, come to life, with a pencil tucked behind its ear. One soft coral-to-raspberry bar with a small face (two dark eyes with a glint, rosy cheeks, a little smile that opens when it talks). No arms, no extra parts: Min acts by stretching, leaning and bouncing. It stretches with your voice like a level meter, leans toward what it's talking about, and its pencil leaves its ear to write the notes. Poses: wave, listen (headphones), think (thought bubble), write, point, celebrate (eyes closed with joy).
+
+Min shows people around the welcome guide and turns up in the main window's quiet moments: the home screen, "Listening…" before the first words, "Writing your notes…", transcribing a file, and the empty Ask tab. Not on busy screens, and never more than once per view.
+
+Min is drawn in code (`Minutes/Views/Min.swift`); `--selftest-onboarding` draws every pose and each place it appears. Min speaks in short, friendly lines, still plain: "I write down what's said as it happens, right here on your Mac."
+
 ## Color
 
 | Role | Hex | Use |
@@ -32,7 +42,14 @@ Inside the app, Minutes follows the system accent color. Speaker labels use the 
 
 ## Type
 
-Brand images use Inter (SIL Open Font License): Bold for the name, Medium for the tagline, SemiBold for short feature lines. The app itself uses the system font.
+Brand images use Inter (SIL Open Font License): Bold for the name, Medium for the tagline, SemiBold for short feature lines.
+
+The app uses the system's own fonts:
+
+- **New York** (the system serif, `Font.display`) for titles only: a meeting's title, the headings in its notes, a question asked about it, the home screen, the welcome guide's page titles and Min's captions.
+- **SF** for everything else: body text, controls, lists, the sidebar.
+
+Notes, transcripts and answers read in one column, at most 700 pt wide (about 75 characters), with 48 pt margins (`Reading`). Body text is 15 pt with about 1.45× line height. Sections get room above them (36 pt before a section heading); a heading stays close to what it heads; list items sit a little closer than paragraphs. When in doubt, add space rather than lines or boxes.
 
 ## Voice
 

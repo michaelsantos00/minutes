@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 import Observation
+import EventKit
 
 @MainActor @Observable
 final class AppModel {
@@ -25,7 +26,13 @@ final class AppModel {
     /// Set by the main window so notifications and the menu bar can reopen it.
     @ObservationIgnored var openMainWindow: (() -> Void)?
 
+    /// A fresh install, until the welcome guide is finished or closed. The
+    /// guide opens with the main window, which meanwhile doesn't ask for
+    /// calendar or notification access itself: the guide asks, in context.
+    private(set) var welcomePending = false
+
     init() {
+        welcomePending = Self.isFreshInstall(store)
         recorder.onFinished = { [weak self] recording in self?.recordingFinished(recording) }
         detector.app = self
         meetingEnd.app = self
@@ -48,6 +55,37 @@ final class AppModel {
     func showWindow() {
         openMainWindow?()
         NSApp.activate()
+    }
+
+    // MARK: Welcome guide
+
+    /// Decided on the first launch of a version with the guide, then kept
+    /// (the guide saves settings as you go, so quitting halfway still brings
+    /// it back): fresh means no meetings and none of the main settings ever
+    /// saved. Someone who used Minutes before the guide existed is marked as
+    /// done, so it only opens when they ask for it (Help menu).
+    private static func isFreshInstall(_ store: MeetingStore) -> Bool {
+        guard !CommandLine.arguments.contains(where: { $0.hasPrefix("--selftest") }) else { return false }
+        let d = UserDefaults.standard
+        if let done = d.object(forKey: AppSettings.Key.welcomeDone) as? Bool { return !done }
+        // Only what was saved, not the registered defaults.
+        let saved = Bundle.main.bundleIdentifier.flatMap { d.persistentDomain(forName: $0) } ?? [:]
+        let used = [AppSettings.Key.userName, AppSettings.Key.provider, AppSettings.Key.speechEngine,
+                    AppSettings.Key.meetingsFolder, AppSettings.Key.callDetection, AppSettings.Key.mlxModel,
+                    AppSettings.DictationKey.enabled]
+        let fresh = store.meetings.isEmpty && !used.contains(where: { saved[$0] != nil })
+        d.set(!fresh, forKey: AppSettings.Key.welcomeDone)
+        return fresh
+    }
+
+    /// The welcome guide closed: don't open it by itself again, and start
+    /// following the calendar if access was given.
+    func welcomeFinished() {
+        UserDefaults.standard.set(true, forKey: AppSettings.Key.welcomeDone)
+        welcomePending = false
+        if EKEventStore.authorizationStatus(for: .event) == .fullAccess {
+            Task { await calendar.activate() }
+        }
     }
 
     // MARK: Recording

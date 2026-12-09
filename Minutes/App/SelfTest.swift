@@ -22,6 +22,7 @@ import AppKit
 ///   Minutes --selftest-hud out.png              (the floating bar, in a few states)
 ///   Minutes --selftest-meeting-end [out.png]    (when a meeting counts as over; the popup, drawn)
 ///   Minutes --selftest-calendar-notes           (what goes into a calendar event, and replacing it)
+///   Minutes --selftest-onboarding out-dir        (every page of the welcome guide, light and dark, Min's poses, Min in the main window)
 ///   Minutes --selftest-brand-shots docs/images  (README product shots, from the app's views)
 ///   Minutes --selftest-dictation-pipe speech.wav [--speech …]  (audio before the model is ready isn't lost)
 ///   Minutes --selftest-enhance mlx speech.aiff --model mlx-community/Qwen3.5-4B-4bit
@@ -52,8 +53,8 @@ enum SelfTest {
             let path = args[i + 1]
             run {
                 #if DEBUG
-                try await MainActor.run { try BrandShots.render(to: URL(fileURLWithPath: path)) }
-                out("wrote notes.png, transcript.png and dictation.png to \(path)")
+                try await BrandShots.render(to: URL(fileURLWithPath: path))
+                out("wrote notes.png, transcript.png, dictation.png, min.png and welcome.png to \(path)")
                 #endif
             }
         } else if let i = args.firstIndex(of: "--selftest-hud"), i + 1 < args.count {
@@ -62,6 +63,9 @@ enum SelfTest {
         } else if let i = args.firstIndex(of: "--selftest-meeting-end") {
             let path = i + 1 < args.count && !args[i + 1].hasPrefix("--") ? args[i + 1] : nil
             run { try await meetingEndTest(path) }
+        } else if let i = args.firstIndex(of: "--selftest-onboarding"), i + 1 < args.count {
+            let path = args[i + 1]
+            run { try await onboardingTest(path) }
         } else if args.contains("--selftest-calendar-notes") {
             run { try await MainActor.run { try calendarNotesTest() } }
         } else if args.contains("--selftest-popular") {
@@ -114,6 +118,95 @@ enum SelfTest {
 
     static func out(_ s: String) {
         FileHandle.standardOutput.write(Data((s + "\n").utf8))
+    }
+
+    /// Draws Min in every pose, every page of the welcome guide, and Min in
+    /// the main window (home, and the waiting moments), in light and dark, as
+    /// the real windows show them (AppKit controls included).
+    /// The guide runs in preview mode: nothing is asked for, downloaded,
+    /// recorded or saved.
+    @MainActor static func onboardingTest(_ dir: String) async throws {
+        guard let app = AppModel.shared else { throw LLMError.notConfigured("No app model") }
+        let folder = URL(fileURLWithPath: dir, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        func write(_ image: NSImage?, _ name: String) throws {
+            guard let tiff = image?.tiffRepresentation,
+                  let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else {
+                throw LLMError.notConfigured("Couldn't draw \(name)")
+            }
+            try png.write(to: folder.appendingPathComponent(name))
+            out("drew \(name)")
+        }
+
+        // Min in each pose, at three moments.
+        let sheet = VStack(spacing: 6) {
+            ForEach(0..<3, id: \.self) { row in
+                HStack(spacing: 10) {
+                    ForEach(Array(Min.Pose.allCases.enumerated()), id: \.offset) { _, pose in
+                        MinFigure(pose: pose, level: 0.4 + Double(row) * 0.25, thought: "text.bubble",
+                                  t: 1.3 + Double(row) * 0.41, size: 150)
+                            .frame(width: 175, height: 185)
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .background(Brand.paper)
+        let renderer = ImageRenderer(content: sheet)
+        renderer.scale = 2
+        try write(renderer.nsImage, "min-poses.png")
+
+        /// Draws a view the way a window shows it (AppKit controls included).
+        func draw<V: View>(_ view: V, size: CGSize, dark: Bool, wait: Int = 1000, _ name: String) async throws {
+            let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -6000, y: -6000), size: size),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let host = NSHostingView(rootView: view.environment(app))
+            host.frame = NSRect(origin: .zero, size: size)
+            window.contentView = host
+            window.orderFrontRegardless()
+            try await Task.sleep(for: .milliseconds(wait))
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+                throw LLMError.notConfigured("Couldn't draw \(name)")
+            }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let image = NSImage(size: host.bounds.size)
+            image.addRepresentation(rep)
+            try write(image, name)
+            window.orderOut(nil)
+        }
+
+        for dark in [false, true] {
+            let suffix = dark ? "-dark" : ""
+            for step in Onboarding.Step.allCases {
+                let guide = Onboarding(step: step, preview: true)
+                if step == .listen || step == .done {
+                    guide.micStatus = .authorized
+                    guide.micHeard = true
+                    guide.macAudio = .heard
+                }
+                try await draw(OnboardingView(guide: guide), size: OnboardingView.size, dark: dark,
+                               wait: step == .done ? 1400 : 1000, "\(step.rawValue)-\(step)\(suffix).png")
+            }
+
+            // Min in the main window: home, and the moments it shows up in.
+            let paper = Color(nsColor: .windowBackgroundColor)
+            try await draw(HomeView().background(paper), size: CGSize(width: 760, height: 560), dark: dark,
+                           "main-home\(suffix).png")
+            let moments = HStack(alignment: .top, spacing: 0) {
+                MinCallout(pose: .listen, level: 0.5, size: 120, title: "Listening…",
+                           message: "The transcript appears here as people talk.")
+                MinCallout(pose: .write, title: "Writing your notes…", message: "Long meeting — reading part 2 of 4…")
+                MinCallout(pose: .think, thought: "waveform", message: "Telling speakers apart…")
+                MinCallout(pose: .think, thought: "questionmark", title: "Ask about this meeting",
+                           message: "Try “What did we agree on?” or “Draft a follow-up email.”")
+            }
+            .frame(width: 1240, height: 330)
+            .background(paper)
+            try await draw(moments, size: CGSize(width: 1240, height: 330), dark: dark, "main-moments\(suffix).png")
+        }
     }
 
     /// The summary and action items picked out of each template's notes, the

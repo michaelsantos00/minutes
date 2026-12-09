@@ -24,8 +24,7 @@ final class DictationHistory {
     @ObservationIgnored private let log = Logger(subsystem: "com.devenio.Minutes", category: "dictation")
 
     init(fileURL: URL? = nil) {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        self.fileURL = fileURL ?? support.appendingPathComponent("Minutes/Dictation.json")
+        self.fileURL = fileURL ?? AppFolder.data.appendingPathComponent("Dictation.json")
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let data = try? Data(contentsOf: self.fileURL),

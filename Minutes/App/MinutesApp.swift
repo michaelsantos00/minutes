@@ -29,6 +29,17 @@ struct MinutesApp: App {
                 .environment(app)
         }
 
+        Window("Welcome to Minutes", id: "welcome") {
+            OnboardingView()
+                .environment(app)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentSize)
+        .windowBackgroundDragBehavior(.enabled)
+        .restorationBehavior(.disabled)
+        .defaultLaunchBehavior(.suppressed)
+        .defaultPosition(.center)
+
         Window("Dictation History", id: "dictation") {
             DictationHistoryView()
                 .environment(app)
@@ -46,8 +57,12 @@ struct MinutesApp: App {
 
 struct AppCommands: Commands {
     let app: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        CommandGroup(replacing: .help) {
+            Button("Welcome Guide") { openWindow(id: "welcome") }
+        }
         CommandGroup(replacing: .newItem) {
             Button("New Meeting") { app.startNewMeeting() }
                 .keyboardShortcut("n")

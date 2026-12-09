@@ -82,6 +82,8 @@ struct AppSettings {
         static let addNotesToCalendar = "addNotesToCalendar"
         /// Identifier of the calendar for new notes events; empty = the default calendar.
         static let notesCalendar = "notesCalendarID"
+        /// The welcome guide was finished or closed (or Minutes was in use before it existed).
+        static let welcomeDone = "welcomeGuideDone"
     }
 
     static let defaultAnthropicModel = "claude-sonnet-5-5"
@@ -210,6 +212,21 @@ struct AppSettings {
 /// "Open at login". macOS keeps this (System Settings › General › Login
 /// Items), not Minutes' settings, and the user can change it there, so it's
 /// read fresh rather than stored.
+/// Where Minutes keeps meetings, people and dictations:
+/// ~/Library/Application Support/Minutes. A copy built with another bundle
+/// identifier (`scripts/install-test-copy.sh`) keeps them in
+/// "Minutes (<identifier>)" instead; its settings, permissions and keychain
+/// items also go with its identifier. So a test copy starts like a fresh
+/// install and never touches the real app's data. Downloaded models
+/// (Minutes/Models) are shared.
+enum AppFolder {
+    static let realIdentifier = "com.devenio.Minutes"
+    static let identifier = Bundle.main.bundleIdentifier ?? realIdentifier
+    static var isTestCopy: Bool { identifier != realIdentifier }
+    static let data = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent(isTestCopy ? "Minutes (\(identifier))" : "Minutes", isDirectory: true)
+}
+
 enum LoginItem {
     static var isEnabled: Bool { SMAppService.mainApp.status == .enabled }
     /// Turned on, but macOS wants the user to allow it in Login Items.
@@ -234,7 +251,8 @@ enum LoginItem {
 }
 
 enum Keychain {
-    static let service = "com.devenio.Minutes"
+    /// The app's bundle identifier, so a test copy has its own keys.
+    static let service = AppFolder.identifier
     static let anthropic = "anthropic-api-key"
     static let openAI = "openai-compatible-api-key"
 

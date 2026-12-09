@@ -24,7 +24,7 @@ struct MeetingDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            MeetingHeader(meeting: binding, meetingID: meetingID)
+            MeetingHeader(meeting: binding, meetingID: meetingID, column: !isLive)
             if isLive, let warning = app.recorder.warning {
                 Banner(text: warning)
             }
@@ -37,8 +37,9 @@ struct MeetingDetailView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 440)
-                .padding(.vertical, 10)
+                .frame(maxWidth: 420)
+                .padding(.top, 18)
+                .padding(.bottom, 6)
                 tabBody
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -90,7 +91,7 @@ struct MeetingDetailView: View {
         case .notes:
             EnhancedNotesView(meetingID: meetingID)
         case .myNotes:
-            NotesEditor(text: binding.notes, placeholder: "Your own notes from this meeting.")
+            NotesEditor(text: binding.notes, placeholder: "Your own notes from this meeting.", column: true)
         case .transcript:
             TranscriptView(meeting: meeting, volatile: [:], live: false)
         case .ask:
@@ -166,17 +167,20 @@ struct MeetingDetailView: View {
 struct MeetingHeader: View {
     @Binding var meeting: Meeting
     let meetingID: UUID
+    /// Line up with the reading column below (not while recording, when the
+    /// notes and live transcript fill the window side by side).
+    var column = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 16) {
                 TextField("Untitled meeting", text: $meeting.title)
-                    .font(.system(size: 26, weight: .bold))
+                    .font(.display(30))
                     .textFieldStyle(.plain)
                 Spacer(minLength: 16)
                 RecordingControl(meetingID: meetingID, hasTranscript: !meeting.transcript.isEmpty)
             }
-            HStack(spacing: 14) {
+            HStack(spacing: 18) {
                 Label(meeting.createdAt.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
                 if meeting.duration > 0 {
                     Label(Fmt.duration(meeting.duration), systemImage: "clock")
@@ -193,9 +197,11 @@ struct MeetingHeader: View {
             .font(.callout)
             .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 28)
-        .padding(.top, 18)
-        .padding(.bottom, 14)
+        .padding(.horizontal, column ? Reading.margin : 28)
+        .padding(.top, 26)
+        .padding(.bottom, 20)
+        .frame(maxWidth: column ? Reading.width : .infinity)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -297,24 +303,31 @@ struct Banner: View {
 struct NotesEditor: View {
     @Binding var text: String
     let placeholder: String
+    /// Keep to the reading column (the My Notes tab) rather than the pane.
+    var column = false
 
     var body: some View {
+        // The text view insets its text by 5 points; the placeholder matches.
+        let margin = column ? Reading.margin : 32
         ZStack(alignment: .topLeading) {
             TextEditor(text: $text)
-                .font(.system(size: 15))
-                .lineSpacing(3)
+                .font(.system(size: Reading.bodySize))
+                .lineSpacing(Reading.lineSpacing)
                 .scrollContentBackground(.hidden)
-                .padding(.horizontal, 23)
-                .padding(.vertical, 16)
+                .padding(.horizontal, margin - 5)
+                .padding(.vertical, 24)
             if text.isEmpty {
                 Text(placeholder)
-                    .font(.system(size: 15))
+                    .font(.system(size: Reading.bodySize))
+                    .lineSpacing(Reading.lineSpacing)
                     .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 16)
+                    .padding(.horizontal, margin)
+                    .padding(.vertical, 24)
                     .allowsHitTesting(false)
             }
         }
+        .frame(maxWidth: column ? Reading.width : .infinity)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -326,9 +339,15 @@ struct EnhancedNotesView: View {
         let meeting = app.store[meetingID] ?? Meeting(id: meetingID)
         let generating = app.notes.enhancing.contains(meetingID)
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 20) {
+                let hasNotes = !(meeting.enhancedNotes?.isEmpty ?? true)
                 if let status = app.notes.transcribing[meetingID] {
-                    StatusRow(text: status)
+                    if hasNotes || generating {
+                        StatusRow(text: status)
+                    } else {
+                        MinCallout(pose: .think, thought: "waveform", message: status)
+                            .padding(.top, 40)
+                    }
                 }
                 if let error = app.notes.errors[meetingID] {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -338,14 +357,17 @@ struct EnhancedNotesView: View {
                     MarkdownView(text: notes)
                     if generating { StatusRow(text: app.notes.enhanceStatus[meetingID] ?? "Writing…") }
                 } else if generating {
-                    StatusRow(text: app.notes.enhanceStatus[meetingID] ?? "Reading the transcript and writing your notes…")
+                    MinCallout(pose: .write, title: "Writing your notes…",
+                               message: app.notes.enhanceStatus[meetingID] ?? "Reading the transcript and writing it up.")
+                        .padding(.top, 40)
                 } else if app.notes.transcribing[meetingID] == nil {
                     emptyState(meeting)
                 }
             }
-            .padding(.horizontal, 32)
-            .padding(.vertical, 18)
-            .frame(maxWidth: 860, alignment: .leading)
+            .padding(.horizontal, Reading.margin)
+            .padding(.top, 18)
+            .padding(.bottom, 56)
+            .frame(maxWidth: Reading.width, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
     }
@@ -354,16 +376,19 @@ struct EnhancedNotesView: View {
         VStack(alignment: .leading, spacing: 12) {
             if meeting.transcript.isEmpty && meeting.notes.trimmed.isEmpty {
                 Text("Nothing here yet. Start recording, and your summary will show up here when the meeting ends.")
+                    .font(.system(size: Reading.bodySize))
+                    .lineSpacing(Reading.lineSpacing)
                     .foregroundStyle(.secondary)
             } else if !AppSettings.current.llmConfigured {
                 Text("Choose a model to turn this into notes.")
-                    .font(.headline)
+                    .font(.display(21, weight: .semibold))
                 Text(AppSettings.current.llmNotConfiguredReason)
+                    .lineSpacing(3)
                     .foregroundStyle(.secondary)
                 SettingsLink { Text("Open Settings…") }
             } else {
                 Text("Turn your transcript and notes into a clean summary.")
-                    .font(.headline)
+                    .font(.display(21, weight: .semibold))
                 Button { app.enhance(meetingID) } label: {
                     Label("Generate notes", systemImage: "sparkles")
                 }
@@ -404,7 +429,7 @@ struct TranscriptView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 18) {
                     if !live, !meeting.voicesInTranscript.isEmpty {
                         PeopleStrip(meeting: meeting)
                             .padding(.bottom, 4)
@@ -419,7 +444,10 @@ struct TranscriptView: View {
                     }
                     Color.clear.frame(height: 1).id("end")
                 }
-                .padding(16)
+                .padding(.horizontal, live ? 22 : Reading.margin)
+                .padding(.vertical, live ? 20 : 24)
+                .frame(maxWidth: live ? .infinity : Reading.width)
+                .frame(maxWidth: .infinity)
             }
             .onChange(of: segments.count) {
                 if live { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) } }
@@ -429,13 +457,25 @@ struct TranscriptView: View {
             }
             .overlay {
                 if segments.isEmpty && volatileEntries.isEmpty {
-                    ContentUnavailableView(
-                        live ? "Listening…" : "No transcript",
-                        systemImage: live ? "waveform" : "text.bubble",
-                        description: Text(live ? "The transcript appears here as people talk." : "This meeting doesn't have a transcript yet."))
+                    if live {
+                        ListeningCallout()
+                    } else {
+                        ContentUnavailableView("No transcript", systemImage: "text.bubble",
+                                               description: Text("This meeting doesn't have a transcript yet."))
+                    }
                 }
             }
         }
+    }
+}
+
+/// Min listening along (stretching with the sound) until the first words come in.
+private struct ListeningCallout: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        MinCallout(pose: .listen, level: AudioMeter.level(rms: max(app.recorder.micLevel, app.recorder.systemLevel)),
+                   size: 120, title: "Listening…", message: "The transcript appears here as people talk.")
     }
 }
 
@@ -624,8 +664,8 @@ struct SegmentBubble: View {
 
     var body: some View {
         HStack {
-            if isMe { Spacer(minLength: 40) }
-            VStack(alignment: isMe ? .trailing : .leading, spacing: 3) {
+            if isMe { Spacer(minLength: 56) }
+            VStack(alignment: isMe ? .trailing : .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     if let voice {
                         VoiceNameButton(tag: voice, label: label)
@@ -637,16 +677,17 @@ struct SegmentBubble: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 Text(text)
-                    .font(.system(size: 13.5))
+                    .font(.system(size: 14))
+                    .lineSpacing(3)
                     .italic(isVolatile)
                     .foregroundStyle(isVolatile ? .secondary : .primary)
                     .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                     .background(isMe ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.10),
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
-            if !isMe { Spacer(minLength: 40) }
+            if !isMe { Spacer(minLength: 56) }
         }
     }
 }
@@ -660,12 +701,13 @@ struct ChatView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(messages) { message in
                         if message.role == .user {
                             Text(message.text)
-                                .font(.headline)
-                                .padding(.top, 10)
+                                .font(.display(20, weight: .semibold))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, message.id == messages.first?.id ? 0 : 26)
                         } else if message.text.isEmpty && isAnswering {
                             ProgressView().controlSize(.small)
                         } else {
@@ -674,9 +716,10 @@ struct ChatView: View {
                     }
                     Color.clear.frame(height: 1).id("end")
                 }
-                .padding(.horizontal, 32)
-                .padding(.vertical, 16)
-                .frame(maxWidth: 860, alignment: .leading)
+                .padding(.horizontal, Reading.margin)
+                .padding(.top, 18)
+                .padding(.bottom, 40)
+                .frame(maxWidth: Reading.width, alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
             .onChange(of: messages.last?.text) {
@@ -684,8 +727,8 @@ struct ChatView: View {
             }
             .overlay {
                 if messages.isEmpty {
-                    ContentUnavailableView("Ask about this meeting", systemImage: "sparkles",
-                                           description: Text("Try “What did we agree on?” or “Draft a follow-up email.”"))
+                    MinCallout(pose: .think, thought: "questionmark", title: "Ask about this meeting",
+                               message: "Try “What did we agree on?” or “Draft a follow-up email.”")
                 }
             }
         }
@@ -716,12 +759,14 @@ struct AskBar: View {
                 .disabled(question.trimmed.isEmpty)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color(nsColor: .separatorColor)))
-        .frame(maxWidth: 760)
-        .padding(.horizontal, 24)
+        .font(.system(size: 14))
+        .padding(.horizontal, 16)
         .padding(.vertical, 12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color(nsColor: .separatorColor)))
+        .frame(maxWidth: Reading.column)
+        .padding(.horizontal, 32)
+        .padding(.top, 10)
+        .padding(.bottom, 18)
     }
 }

@@ -17,13 +17,20 @@ struct ContentView: View {
                 HomeView()
             }
         }
-        .task { await app.calendar.activate() }
         .task {
-            if AppSettings.current.callDetection != "off" {
+            // On a fresh install the welcome guide asks for these, in context.
+            guard !app.welcomePending else { return }
+            await app.calendar.activate()
+        }
+        .task {
+            if !app.welcomePending, AppSettings.current.callDetection != "off" {
                 await Notifier.shared.requestAuthorization()
             }
         }
-        .onAppear { app.openMainWindow = { openWindow(id: "main") } }
+        .onAppear {
+            app.openMainWindow = { openWindow(id: "main") }
+            if app.welcomePending { openWindow(id: "welcome") }
+        }
         .alert("Couldn't start recording",
                isPresented: Binding(get: { app.recorder.errorMessage != nil },
                                     set: { if !$0 { app.recorder.errorMessage = nil } })) {
@@ -154,7 +161,7 @@ struct MeetingRow: View {
     let isRecording: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 if isRecording {
                     Image(systemName: "record.circle.fill")
@@ -170,7 +177,7 @@ struct MeetingRow: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 4)
     }
 
     private var subtitle: String {
@@ -212,17 +219,22 @@ struct HomeView: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
-        VStack(spacing: 22) {
-            Image(systemName: "waveform.circle.fill")
-                .font(.system(size: 64))
-                .foregroundStyle(.tint)
-            VStack(spacing: 8) {
+        VStack(spacing: 28) {
+            // Min waves hello, or listens along while a meeting records.
+            Min(pose: app.recorder.isBusy ? .listen : .wave,
+                level: app.recorder.isBusy
+                    ? AudioMeter.level(rms: max(app.recorder.micLevel, app.recorder.systemLevel)) : 0,
+                size: 170)
+                .padding(.bottom, -22)
+            VStack(spacing: 12) {
                 Text(app.recorder.isBusy ? "Recording in progress" : "Ready when you are")
-                    .font(.title.weight(.semibold))
+                    .font(.display(34))
                 Text("Start recording when your call begins. Jot down notes as you go — Minutes transcribes both sides on your Mac and writes up the summary when you're done.")
+                    .font(.system(size: 15))
+                    .lineSpacing(4)
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: 460)
+                    .frame(maxWidth: 440)
             }
             if app.recorder.isBusy {
                 Button("Go to the meeting") { app.store.selectedID = app.recorder.meetingID }
@@ -245,7 +257,7 @@ struct HomeView: View {
                     .buttonStyle(.link)
             }
         }
-        .padding(40)
+        .padding(56)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -259,16 +271,16 @@ struct NextEventCard: View {
             Image(systemName: "calendar")
                 .font(.title2)
                 .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(event.title).font(.headline).lineLimit(1)
                 Text(detail).font(.callout).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
             Button("Start notes") { app.startNewMeeting(from: event) }
         }
-        .padding(14)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .frame(maxWidth: 460)
+        .padding(16)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(maxWidth: 440)
     }
 
     private var detail: String {

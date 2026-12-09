@@ -34,8 +34,7 @@ final class PeopleStore {
 
     /// - Parameter fileURL: another file, for self-tests.
     init(fileURL: URL? = nil) {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        self.fileURL = fileURL ?? support.appendingPathComponent("Minutes/People.json")
+        self.fileURL = fileURL ?? AppFolder.data.appendingPathComponent("People.json")
         load()
     }
 
