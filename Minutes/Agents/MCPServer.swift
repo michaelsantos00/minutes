@@ -449,9 +449,6 @@ final class MCPServer {
             let changed = ready.filter { $0.modified > since }.map { ($0, $0.meeting.createdAt > since) }
             page = Self.page(changed, limit: limit)
             more = changed.count > page.count
-            // The next call starts after the last one given (to the
-            // millisecond, which every meeting sharing it was given with).
-            if more, let last = page.last { cursor = Self.ceilMillisecond(last.item.modified) }
         } else {
             let paths = self.paths
             func select(_ ledger: AgentLedger) -> (page: [Change], more: Bool) {
@@ -496,6 +493,10 @@ final class MCPServer {
             page = chosen.page
             more = chosen.more
         }
+        // With more to come, the next call starts after the last one given
+        // (to the millisecond, which every meeting sharing it was given with),
+        // also when Minutes remembers, for an agent switching to `since`.
+        if more, let last = page.last { cursor = Self.ceilMillisecond(last.item.modified) }
         // A meeting still being worked on is given once it's done; on the
         // last page, don't let the cursor pass its last save in case it
         // finishes without another. (With more to come the cursor must move

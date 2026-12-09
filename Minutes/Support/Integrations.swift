@@ -669,16 +669,22 @@ enum IntegrationRunner {
         private func start(_ continuation: CheckedContinuation<(Int32, Bool), Never>) {
             self.continuation = continuation
             let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
-            source.setEventHandler { [self] in reap() }
+            // The exit event comes once, possibly a moment before the
+            // process can be reaped, so this wait blocks (briefly).
+            source.setEventHandler { [self] in reap(blocking: true) }
             self.source = source
             source.resume()
-            let stop = DispatchWorkItem { [self] in
-                guard !finished else { return }
+            // Timers hold the watcher weakly: a cancelled one waits out its
+            // deadline in the queue and shouldn't keep everything alive.
+            let stop = DispatchWorkItem { [weak self] in
+                guard let self, !finished else { return }
                 timedOut = true
                 kill(-pid, SIGTERM)
-                let kill9 = DispatchWorkItem { [self] in
-                    guard !finished else { return }
+                let kill9 = DispatchWorkItem { [weak self] in
+                    guard let self, !finished else { return }
                     kill(-pid, SIGKILL)
+                    // In case the exit event was missed.
+                    reap(blocking: false)
                 }
                 timers.append(kill9)
                 queue.asyncAfter(deadline: .now() + 5, execute: kill9)
@@ -686,21 +692,23 @@ enum IntegrationRunner {
             timers.append(stop)
             queue.asyncAfter(deadline: .now() + timeout, execute: stop)
             // It may have exited before the source was watching.
-            reap()
+            reap(blocking: false)
         }
 
-        private func reap() {
+        private func reap(blocking: Bool) {
             guard !finished else { return }
             // Timed out: kill whatever it left behind while the leader, even
             // exited, still holds the group id.
             if timedOut { kill(-pid, SIGKILL) }
             var raw: Int32 = 0
             var reaped: pid_t
-            repeat { reaped = waitpid(pid, &raw, WNOHANG) } while reaped == -1 && errno == EINTR
+            repeat { reaped = waitpid(pid, &raw, blocking ? 0 : WNOHANG) } while reaped == -1 && errno == EINTR
             guard reaped == pid || reaped == -1 else { return }   // 0: still running
             finished = true
             timers.forEach { $0.cancel() }
+            timers.removeAll()
             source?.cancel()
+            source = nil   // its handler holds the watcher
             // Exited: its code; killed by a signal: 128 + the signal.
             let signal = raw & 0x7f
             let status: Int32 = reaped == -1 ? 1 : (signal == 0 ? (raw >> 8) & 0xff : 128 + signal)
