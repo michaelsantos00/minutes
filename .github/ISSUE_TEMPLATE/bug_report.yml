@@ -1,0 +1,61 @@
+name: Something went wrong
+description: A bug, a crash, or Minutes doing something you didn't expect.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Please **don't attach recordings or transcripts of real meetings**: describe what was said instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Minutes version
+      description: Minutes › About Minutes.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+      placeholder: MacBook Pro M4, macOS 27.2
+    validations:
+      required: true
+  - type: dropdown
+    id: speech
+    attributes:
+      label: Transcription
+      options:
+        - Apple speech
+        - Parakeet (downloaded model)
+        - Not sure
+  - type: dropdown
+    id: notes
+    attributes:
+      label: Notes model
+      options:
+        - Apple Intelligence (on this Mac)
+        - Private Cloud Compute
+        - A downloaded open model (MLX)
+        - Claude
+        - Ollama
+        - Another OpenAI-compatible server
+        - Not sure
+  - type: input
+    id: call
+    attributes:
+      label: Call app and audio
+      description: If it happened during a call.
+      placeholder: Zoom, on AirPods
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Screenshots, or what Settings › Call Detection › Recent activity shows.

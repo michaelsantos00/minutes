@@ -1,0 +1,11 @@
+name: An idea
+description: Something Minutes could do, or do better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: What you're trying to do, and how Minutes gets in the way today.
+    validations:
+      required: true

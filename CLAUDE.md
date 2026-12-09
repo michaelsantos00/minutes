@@ -10,7 +10,7 @@ A native macOS meeting notetaker. It records your mic ("Me") and the Mac's audio
 - Swift packages (declared in `project.yml`, resolved into DerivedData), only for open models:
   - `mlx-swift-lm` (MLXLLM, MLXLMCommon, MLXFoundationModels) + `swift-huggingface` + `swift-transformers`: open note-writing models via MLX. Imports stay in `AI/LocalLLM.swift`, since MLXLMCommon's `LanguageModel`/`Tokenizer` clash with FoundationModels. The Hugging Face macros (`MLXHuggingFace`) are deliberately not used, so command-line builds need no macro trust; `LocalLLM.swift` has the hand-written tokenizer bridge instead.
   - `FluidAudio`: Parakeet speech models and the speaker model (pyannote) on Core ML. Imports stay in `Transcription/Parakeet.swift` and `Transcription/SpeakerSeparation.swift` (FluidAudio has its own `Speaker` type).
-- Signing: `Config/Signing.xcconfig` signs ad hoc by default; a git-ignored `Config/Signing.local.xcconfig` (see the `.example`) sets your own identity, e.g. `Developer ID Application`. Hardened runtime off, not sandboxed. Stable signing matters — TCC permissions (mic, system audio, Accessibility) are tied to the signature, so ad-hoc builds ask again after rebuilding.
+- Signing: `Config/Signing.xcconfig` signs ad hoc by default; a git-ignored `Config/Signing.local.xcconfig` (see the `.example`) sets your own identity, e.g. `Developer ID Application`. Hardened runtime on, as notarization requires (`Config/Minutes.entitlements`: microphone + calendars; Xcode turns it off for ad-hoc Debug builds), not sandboxed. Stable signing matters — TCC permissions (mic, system audio, Accessibility) are tied to the signature, so ad-hoc builds ask again after rebuilding.
 
 ## Commands
 
@@ -20,7 +20,11 @@ A native macOS meeting notetaker. It records your mic ("Me") and the Mac's audio
 ./scripts/install.sh          # Release build → ~/Applications/Minutes.app, then launch
 ./scripts/install-test-copy.sh [--reset|--remove]   # a separate "Minutes Test" (bundle id com.devenio.Minutes.test): starts
                               # like a fresh install, never touches the real app's settings, permissions, keys or data
+./scripts/release.sh [--no-notarize]   # Developer ID build → notarized + stapled build/release/Minutes-<version>.dmg (+ .sha256);
+                              # needs NOTARY_PROFILE, or NOTARY_KEY/NOTARY_KEY_ID/NOTARY_ISSUER (an App Store Connect API key)
 ```
+
+Releases: bump `CFBundleShortVersionString`/`CFBundleVersion` in `project.yml`, commit, tag `vX.Y.Z`, run `release.sh` from a clean checkout of the tag, then `gh release create vX.Y.Z build/release/Minutes-X.Y.Z.dmg build/release/Minutes-X.Y.Z.dmg.sha256`. The README's Download link points at `releases/latest`. README images: `--selftest-brand-shots docs/images` (Debug).
 
 Builds use `~/Library/Developer/Xcode/DerivedData/Minutes-local` — keep build products out of the source folder (it may live in a synced folder).
 

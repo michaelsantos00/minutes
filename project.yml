@@ -63,7 +63,9 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(MINUTES_BUNDLE_ID)
         PRODUCT_NAME: $(MINUTES_APP_NAME)
         PRODUCT_MODULE_NAME: Minutes
-        ENABLE_HARDENED_RUNTIME: NO
+        # Hardened runtime, as notarization requires; the entitlements allow the mic and calendar.
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: Config/Minutes.entitlements
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: NO
