@@ -36,8 +36,8 @@ struct SendSettingsView: View {
     @State private var secretOwner: UUID?
     @State private var shortcuts: [String] = []
     @State private var testResult: IntegrationRunner.Outcome?
-    /// The integration a test is running for: its result only shows for it.
-    @State private var testingID: UUID?
+    /// Integrations with a test running; a result only shows for its own.
+    @State private var testingIDs: Set<UUID> = []
     @State private var confirmRemove = false
 
     private var store: IntegrationStore { app.integrations }
@@ -172,10 +172,10 @@ struct SendSettingsView: View {
         Section {
             HStack(spacing: 10) {
                 Button("Send Test", action: test)
-                    .disabled(testingID == current.id || !current.isReady)
+                    .disabled(testingIDs.contains(current.id) || !current.isReady)
                 Button("Copy Example") { copyExample(current) }
                     .help("Copies what a meeting looks like when it's sent, with made-up content")
-                if testingID == current.id { ProgressView().controlSize(.small) }
+                if testingIDs.contains(current.id) { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Remove…", role: .destructive) { confirmRemove = true }
             }
@@ -226,7 +226,7 @@ struct SendSettingsView: View {
 
     private func test() {
         guard let item = selected else { return }
-        testingID = item.id
+        testingIDs.insert(item.id)
         testResult = nil
         Task {
             var content = item.content
@@ -235,7 +235,7 @@ struct SendSettingsView: View {
                                                        content: content, trigger: .test)
             // Another integration may be selected by now.
             if selectedID == item.id { testResult = outcome }
-            if testingID == item.id { testingID = nil }
+            testingIDs.remove(item.id)
         }
     }
 }
@@ -455,6 +455,8 @@ struct AgentsSettingsView: View {
     @State private var connected: Set<AgentSetup.Client> = []
     @State private var message: String?
     @State private var copied: AgentSetup.Client?
+    /// Agents.json is there but can't be read (agents get nothing meanwhile).
+    @State private var ledgerUnreadable = false
 
     var body: some View {
         Form {
@@ -482,7 +484,12 @@ struct AgentsSettingsView: View {
             }
 
             Section {
-                if ledger.clients.isEmpty {
+                if ledgerUnreadable {
+                    Text("Minutes can't read its list of agents (\(AgentPaths.app.ledger.path)), so agents get nothing until it's fixed or removed.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([AgentPaths.app.ledger]) }
+                } else if ledger.clients.isEmpty {
                     Text("No agent has connected yet.").foregroundStyle(.secondary)
                 }
                 ForEach(ledger.clients.values.sorted { $0.lastSeen > $1.lastSeen }) { client in
@@ -585,7 +592,9 @@ struct AgentsSettingsView: View {
 
     private func reload() {
         let paths = AgentPaths.app
-        ledger = AgentLedger.read(paths)
+        let loaded = AgentLedger.load(paths)
+        ledgerUnreadable = loaded == nil
+        ledger = loaded ?? AgentLedger()
         connected = Set(AgentSetup.Client.allCases.filter { $0.configFile != nil && AgentSetup.isConnected($0) })
     }
 

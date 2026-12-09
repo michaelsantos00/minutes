@@ -182,7 +182,9 @@ extension AgentLedger.Client {
 extension AgentLedger {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        clients = (try? c.decodeIfPresent([String: Client].self, forKey: .clients)) ?? [:]
+        // Not forgiving here: a client that doesn't read back (say, a
+        // blocked one) must make the whole ledger unreadable, never vanish.
+        clients = try c.decodeIfPresent([String: Client].self, forKey: .clients) ?? [:]
         log = (try? c.decodeIfPresent([Entry].self, forKey: .log)) ?? []
     }
 }

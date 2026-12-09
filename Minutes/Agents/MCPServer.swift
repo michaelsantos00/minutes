@@ -496,9 +496,11 @@ final class MCPServer {
             page = chosen.page
             more = chosen.more
         }
-        // A meeting still being worked on is given once it's done; don't let
-        // the cursor pass its last save in case it finishes without another.
-        if let earliest = pending.map(\.modified).min(), earliest <= cursor {
+        // A meeting still being worked on is given once it's done; on the
+        // last page, don't let the cursor pass its last save in case it
+        // finishes without another. (With more to come the cursor must move
+        // on; the last page holds it back.)
+        if !more, let earliest = pending.map(\.modified).min(), earliest <= cursor {
             cursor = Swift.min(cursor, earliest.addingTimeInterval(-0.001))
         }
         touched = page.map { $0.item.meeting.id.uuidString }

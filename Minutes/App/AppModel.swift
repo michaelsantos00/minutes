@@ -172,7 +172,8 @@ final class AppModel {
     private func syncAgentStatus() {
         let status = withObservationTracking {
             let recording = recorder.isBusy ? recorder.meetingID : nil
-            let busy = Set(finishing.keys).union(starting).union(notes.enhancing).union(notes.transcribing.keys)
+            var busy = Set(finishing.keys).union(starting).union(notes.enhancing).union(notes.transcribing.keys)
+            if let recording { busy.remove(recording) }
             return AgentStatus(recording: recording, processing: busy.sorted { $0.uuidString < $1.uuidString })
         } onChange: { [weak self] in
             Task { @MainActor in self?.syncAgentStatus() }

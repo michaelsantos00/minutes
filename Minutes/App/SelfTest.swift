@@ -542,6 +542,15 @@ enum SelfTest {
         let pageTwo = try call("get_new_meetings", ["since": pageOne.body["cursor"] as? String ?? "", "limit": 1])
         try check(titles(pageOne) == ["Budget review"] && pageOne.body["more"] as? Bool == true && titles(pageTwo) == ["Pricing sync"],
                   "since with more: the cursor picks up after the last one given: \(titles(pageOne)) then \(titles(pageTwo))")
+        // A pending meeting saved before them doesn't hold the pages back.
+        try save(live, modified: old.createdAt.addingTimeInterval(-day))
+        let heldOne = try call("get_new_meetings", ["since": AgentLibrary.iso(Date().addingTimeInterval(-60 * day)), "limit": 1])
+        let heldTwo = try call("get_new_meetings", ["since": heldOne.body["cursor"] as? String ?? "", "limit": 1])
+        let heldCursor = AgentLibrary.date(heldTwo.body["cursor"] as? String)
+        try check(titles(heldOne) == ["Budget review"] && titles(heldTwo) == ["Pricing sync"] && heldTwo.body["more"] as? Bool == false
+                  && heldCursor != nil && heldCursor! < old.createdAt.addingTimeInterval(-day),
+                  "an older pending meeting: pages still move on, the last cursor waits for it: \(titles(heldOne)) then \(titles(heldTwo))")
+        try save(live, modified: liveSaved)
         // The recording ends: it turns up.
         AgentStatus(recording: nil).write(paths)
         try save(live, modified: Date())
@@ -592,6 +601,9 @@ enum SelfTest {
         let unreadable = try call("list_meetings", meta: modernMeta)
         try check(unreadable.error && unreadable.text.contains("Agents.json")
                   && (try Data(contentsOf: paths.ledger)) == Data("{ broken".utf8), "an unreadable Agents.json: nothing shared, left as it was")
+        try Data(#"{"clients":{"blocked-one":{"name":"blocked-one","blocked":"yes"}}}"#.utf8).write(to: paths.ledger)
+        let malformed = try call("list_meetings", meta: modernMeta)
+        try check(malformed.error && malformed.text.contains("Agents.json"), "an agent entry that doesn't read back: nothing shared")
         try goodLedger.write(to: paths.ledger)
         let mode = PrivateFile.mode(of: paths.ledger)
         _ = try call("list_meetings", meta: modernMeta)

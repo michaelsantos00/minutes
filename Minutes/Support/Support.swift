@@ -329,23 +329,25 @@ enum PrivateFile {
         let temp = folder.appendingPathComponent(".\(target.lastPathComponent).\(UUID().uuidString.prefix(8)).tmp")
         let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY, mode)
         guard fd >= 0 else { throw Failure(message: "Couldn't write \(target.lastPathComponent): \(String(cString: strerror(errno)))") }
-        var ok = true
+        // The first thing that failed, kept before later calls change errno.
+        var failure: Int32 = 0
         data.withUnsafeBytes { buffer in
             var offset = 0
             while offset < buffer.count {
                 let n = Darwin.write(fd, buffer.baseAddress! + offset, buffer.count - offset)
-                if n <= 0 { ok = false; break }
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { failure = n < 0 ? errno : EIO; break }
                 offset += n
             }
         }
         // The umask may have narrowed it; make it exactly `mode`.
-        fchmod(fd, mode)
-        if ok { ok = fsync(fd) == 0 }
+        if failure == 0, fchmod(fd, mode) != 0 { failure = errno }
+        if failure == 0, fsync(fd) != 0 { failure = errno }
         close(fd)
-        guard ok, rename(temp.path, target.path) == 0 else {
-            let reason = String(cString: strerror(errno))
+        if failure == 0, rename(temp.path, target.path) != 0 { failure = errno }
+        guard failure == 0 else {
             unlink(temp.path)
-            throw Failure(message: "Couldn't write \(target.lastPathComponent): \(reason)")
+            throw Failure(message: "Couldn't write \(target.lastPathComponent): \(String(cString: strerror(failure)))")
         }
     }
 

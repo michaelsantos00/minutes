@@ -629,38 +629,84 @@ enum IntegrationRunner {
             throw Failure("Couldn't start \(executable.lastPathComponent): \(String(cString: strerror(started)))")
         }
 
-        let timedOut = TimeoutFlag()
-        let group = pid
-        let stopper = DispatchWorkItem {
-            timedOut.set()
-            kill(-group, SIGTERM)
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { kill(-group, SIGKILL) }
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: stopper)
-        let status: Int32 = await withCheckedContinuation { continuation in
-            DispatchQueue.global().async {
-                var raw: Int32 = 0
-                while waitpid(group, &raw, 0) == -1 && errno == EINTR {}
-                stopper.cancel()
-                // Exited: its code; killed by a signal: 128 + the signal.
-                let signal = raw & 0x7f
-                continuation.resume(returning: signal == 0 ? (raw >> 8) & 0xff : 128 + signal)
-            }
-        }
+        let (status, timedOut) = await ProcessWatch(pid: pid, timeout: timeout).wait()
         let stdoutText = (try? String(contentsOf: out, encoding: .utf8)) ?? ""
         var stderrText = (try? String(contentsOf: err, encoding: .utf8)) ?? ""
-        if timedOut.isSet {
-            let limit = timeout >= 60 ? "\(Int(timeout / 60)) minutes" : "\(Int(timeout)) seconds"
+        if timedOut {
+            let limit = timeout >= 60 ? "\(Int(timeout / 60)) minutes" : (Int(timeout) == 1 ? "1 second" : "\(Int(timeout)) seconds")
             stderrText = "It was still running after \(limit), so Minutes stopped it."
         }
-        return ProcessResult(status: timedOut.isSet && status == 0 ? 1 : status, stdout: stdoutText, stderr: stderrText)
+        return ProcessResult(status: timedOut && status == 0 ? 1 : status, stdout: stdoutText, stderr: stderrText)
     }
 
-    private final class TimeoutFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value = false
-        func set() { lock.withLock { value = true } }
-        var isSet: Bool { lock.withLock { value } }
+    /// Waits for a spawned process (the leader of its own group) without
+    /// holding a thread, and stops the group on timeout. The exit and the
+    /// timers all run on one serial queue, so they can't race: once the
+    /// process is reaped no signal is sent, and on timeout the rest of the
+    /// group is killed before the leader is reaped (until then its group id
+    /// can't be reused).
+    private final class ProcessWatch: @unchecked Sendable {
+        private let pid: pid_t
+        private let timeout: TimeInterval
+        private let queue = DispatchQueue(label: "com.devenio.Minutes.process")
+        private var source: DispatchSourceProcess?
+        private var timers: [DispatchWorkItem] = []
+        private var finished = false
+        private var timedOut = false
+        private var continuation: CheckedContinuation<(Int32, Bool), Never>?
+
+        init(pid: pid_t, timeout: TimeInterval) {
+            self.pid = pid
+            self.timeout = timeout
+        }
+
+        func wait() async -> (Int32, Bool) {
+            await withCheckedContinuation { continuation in
+                queue.async { self.start(continuation) }
+            }
+        }
+
+        private func start(_ continuation: CheckedContinuation<(Int32, Bool), Never>) {
+            self.continuation = continuation
+            let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
+            source.setEventHandler { [self] in reap() }
+            self.source = source
+            source.resume()
+            let stop = DispatchWorkItem { [self] in
+                guard !finished else { return }
+                timedOut = true
+                kill(-pid, SIGTERM)
+                let kill9 = DispatchWorkItem { [self] in
+                    guard !finished else { return }
+                    kill(-pid, SIGKILL)
+                }
+                timers.append(kill9)
+                queue.asyncAfter(deadline: .now() + 5, execute: kill9)
+            }
+            timers.append(stop)
+            queue.asyncAfter(deadline: .now() + timeout, execute: stop)
+            // It may have exited before the source was watching.
+            reap()
+        }
+
+        private func reap() {
+            guard !finished else { return }
+            // Timed out: kill whatever it left behind while the leader, even
+            // exited, still holds the group id.
+            if timedOut { kill(-pid, SIGKILL) }
+            var raw: Int32 = 0
+            var reaped: pid_t
+            repeat { reaped = waitpid(pid, &raw, WNOHANG) } while reaped == -1 && errno == EINTR
+            guard reaped == pid || reaped == -1 else { return }   // 0: still running
+            finished = true
+            timers.forEach { $0.cancel() }
+            source?.cancel()
+            // Exited: its code; killed by a signal: 128 + the signal.
+            let signal = raw & 0x7f
+            let status: Int32 = reaped == -1 ? 1 : (signal == 0 ? (raw >> 8) & 0xff : 128 + signal)
+            continuation?.resume(returning: (status, timedOut))
+            continuation = nil
+        }
     }
 
     private static func workFolder() throws -> URL {
