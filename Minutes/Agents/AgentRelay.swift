@@ -367,6 +367,9 @@ final class AgentRelay {
 
     /// Adds a connector and returns its token, to show once.
     func addConnector(named name: String) -> String {
+        // The address exists from the first connector on, even before the
+        // relay is switched on (the welcome guide adds one first).
+        if identity == nil { identity = loadIdentity() }
         let token = "mnt_" + Self.randomSecret()
         var base = name.trimmed.isEmpty ? "Web agent" : String(name.trimmed.prefix(80))
         if connectors.contains(where: { $0.name == base }) {

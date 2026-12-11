@@ -868,6 +868,12 @@ enum SelfTest {
             let suffix = dark ? "-dark" : ""
             try await draw(IntegrationsSettingsView(), size: CGSize(width: 760, height: 900), dark: dark, "integrations-settings\(suffix).png")
             try await draw(AgentsSettingsView(), size: CGSize(width: 760, height: 760), dark: dark, "agents-settings\(suffix).png")
+            try await draw(AddRelayConnectorSheet(), size: CGSize(width: 560, height: 330), dark: dark, "add-agent\(suffix).png")
+            let address = "https://minutes-relay.mike-fad.workers.dev/u/abcdefghijklmnopqrstuvwxyz/mcp"
+            for agent in [WebAgent.grokBot, .xai] {
+                try await draw(AddRelayConnectorSheet(preview: (agent, address, "mnt_" + String(repeating: "x", count: 43))),
+                               size: CGSize(width: 560, height: agent == .xai ? 520 : 470), dark: dark, "add-agent-\(agent.rawValue)\(suffix).png")
+            }
             try await draw(SendMeetingSheet(meetingID: UUID(), integrationID: claude.id, previewMeeting: MeetingPayload.sample),
                            size: CGSize(width: 520, height: 420), dark: dark, "send-sheet\(suffix).png")
         }

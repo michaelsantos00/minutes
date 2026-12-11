@@ -11,7 +11,7 @@ import UserNotifications
 @MainActor @Observable
 final class Onboarding {
     enum Step: Int, CaseIterable, Comparable {
-        case welcome, listen, transcribe, notes, speakers, calendar, extras, done
+        case welcome, listen, transcribe, notes, speakers, calendar, extras, agents, done
 
         static func < (a: Step, b: Step) -> Bool { a.rawValue < b.rawValue }
     }
@@ -246,6 +246,7 @@ struct OnboardingView: View {
         case .speakers: SpeakersPage()
         case .calendar: CalendarPage()
         case .extras: ExtrasPage()
+        case .agents: AgentsPage()
         case .done: DonePage()
         }
     }
@@ -318,6 +319,7 @@ private struct OnboardingStage: View {
         case .notes: return .write
         case .speakers, .calendar: return .point
         case .extras: return .wave
+        case .agents: return .think
         case .done: return .celebrate
         }
     }
@@ -354,6 +356,8 @@ private struct OnboardingStage: View {
             return "I can keep an eye on your calendar and your calls."
         case .extras:
             return "A few handy extras, if you like."
+        case .agents:
+            return "Your AI helpers can look things up in your meetings, if you let them."
         case .done:
             return "You're all set. Let's take some notes!"
         }
@@ -453,7 +457,10 @@ private struct BubbleShape: Shape {
 private struct StepProgress: View {
     let step: Onboarding.Step
 
-    private var lit: Int { step.rawValue }
+    /// The mark's seven bars, spread over the steps.
+    private var lit: Int {
+        Int((Double(step.rawValue) / Double(Onboarding.Step.allCases.count - 1) * Double(Brand.bars.count)).rounded())
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -468,14 +475,14 @@ private struct StepProgress: View {
             .frame(height: 30)
             .animation(.spring(response: 0.5, dampingFraction: 0.55), value: lit)
             if step != .welcome {
-                Text(step == .done ? "All done" : "Step \(lit) of \(Onboarding.Step.allCases.count - 2)")
+                Text(step == .done ? "All done" : "Step \(step.rawValue) of \(Onboarding.Step.allCases.count - 2)")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .contentTransition(.numericText())
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(step == .welcome ? "Welcome" : "Step \(lit) of \(Onboarding.Step.allCases.count - 2)")
+        .accessibilityLabel(step == .welcome ? "Welcome" : "Step \(step.rawValue) of \(Onboarding.Step.allCases.count - 2)")
     }
 }
 
@@ -1295,6 +1302,87 @@ private struct ExtrasPage: View {
     }
 }
 
+/// Lets AI apps read the meetings: one switch, then one click per app on
+/// this Mac, and "Add…" for agents on the web (the relay).
+private struct AgentsPage: View {
+    @Environment(Onboarding.self) private var guide
+    @Environment(AppModel.self) private var app
+    @AppStorage(AgentSettings.Key.access) private var access = false
+    @State private var connected: Set<AgentSetup.Client> = []
+    @State private var problem: String?
+    @State private var adding = false
+
+    /// The apps Minutes can add itself to, if they're installed.
+    private var localApps: [AgentSetup.Client] {
+        [AgentSetup.Client.claudeDesktop, .cursor].filter { guide.preview || $0.isInstalled }
+    }
+
+    private var on: Bool { guide.preview || access }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            PageTitle("Use your meetings with AI",
+                      "Ask Claude, Cursor, Grok Bot and other AI apps about your meetings, like “what did we decide about pricing?” They can only read, and meetings you keep private stay hidden.")
+            SetupRow(icon: "sparkle.magnifyingglass", title: "Let AI apps read your meetings",
+                     detail: "Off until you turn it on. Change it any time in Settings › Integrations.",
+                     status: on ? .done : .off) {
+                Toggle("Let AI apps read your meetings", isOn: Binding(get: { on }, set: { if !guide.preview { access = $0 } }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+            if on {
+                SetupRow(icon: "laptopcomputer", title: "Apps on this Mac",
+                         detail: problem ?? (localApps.isEmpty
+                            ? "Claude Desktop and Cursor connect here once installed. Others: Settings › Integrations."
+                            : "Adds Minutes to the app; restart it after. Others: Settings › Integrations."),
+                         status: problem != nil ? .problem : (connected.isEmpty ? .todo : .done)) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(localApps) { client in
+                            Button {
+                                connect(client)
+                            } label: {
+                                Label(client.title, systemImage: connected.contains(client) ? "checkmark" : "plus")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .disabled(connected.contains(client))
+                        }
+                    }
+                    .fixedSize()
+                }
+                SetupRow(icon: "cloud", title: "Agents on the web",
+                         detail: app.relay.connectors.isEmpty
+                            ? "Grok Bot, the OpenAI or Claude API, n8n… Minutes gives each a private address and key to paste in."
+                            : "Connected: \(app.relay.connectors.map(\.name).joined(separator: ", ")). Works while Minutes is open and your Mac is awake.",
+                         status: app.relay.connectors.isEmpty ? .todo : .done) {
+                    Button(app.relay.connectors.isEmpty ? "Add…" : "Add Another…") {
+                        if !guide.preview { adding = true }
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: on)
+        .sheet(isPresented: $adding) { AddRelayConnectorSheet() }
+        .onAppear(perform: refresh)
+    }
+
+    private func connect(_ client: AgentSetup.Client) {
+        guard !guide.preview else { return }
+        do {
+            try AgentSetup.connect(client)
+            problem = nil
+        } catch {
+            problem = error.localizedDescription
+        }
+        refresh()
+    }
+
+    private func refresh() {
+        guard !guide.preview else { return }
+        connected = Set(localApps.filter { AgentSetup.isConnected($0) })
+    }
+}
+
 private struct DonePage: View {
     @Environment(Onboarding.self) private var guide
     @Environment(AppModel.self) private var app
@@ -1321,7 +1409,8 @@ private struct DonePage: View {
                         settings.callDetection == "off" ? .off : .done)
                 summary("keyboard", "Dictation",
                         settings.dictationEnabled ? "\(settings.dictationTrigger == .hold ? "Hold" : "Press") \(settings.dictationShortcut.title)" : "Off",
-                        settings.dictationEnabled ? .done : .off, last: true)
+                        settings.dictationEnabled ? .done : .off)
+                summary("sparkle.magnifyingglass", "AI apps", agentsText, AgentSettings.accessOn ? .done : .off, last: true)
             }
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
@@ -1358,6 +1447,13 @@ private struct DonePage: View {
         default:
             return settings.llmConfigured ? (settings.providerKind.title, .done) : (settings.llmNotConfiguredReason, .problem)
         }
+    }
+
+    private var agentsText: String {
+        guard AgentSettings.accessOn else { return "Off" }
+        let local = [AgentSetup.Client.claudeDesktop, .cursor].filter { $0.isInstalled && AgentSetup.isConnected($0) }.map(\.title)
+        let names = local + app.relay.connectors.map(\.name)
+        return names.isEmpty ? "Allowed · connect them in Settings › Integrations" : names.joined(separator: ", ")
     }
 
     private func callText(_ mode: String) -> String {

@@ -636,7 +636,7 @@ struct RelaySettingsSection: View {
         Section {
             Toggle(isOn: $relayOn) {
                 Text("Reach Minutes from the web")
-                Text("For agents that run in the cloud, like Grok Bot. They reach this Mac through Minutes' relay while Minutes is open and the Mac is awake.")
+                Text("For agents that run in the cloud: Grok Bot, the xAI, OpenAI and Claude APIs, n8n and others. They reach this Mac through Minutes' relay while Minutes is open and the Mac is awake.")
             }
             .disabled(!access)
             if relayOn && access {
@@ -677,7 +677,7 @@ struct RelaySettingsSection: View {
                     }
                 }
                 HStack {
-                    Button("Add Connector…") { adding = true }
+                    Button("Connect an Agent…") { adding = true }
                     Spacer()
                     Menu {
                         Button("New Address…") { confirmNewAddress = true }
@@ -691,7 +691,7 @@ struct RelaySettingsSection: View {
         } header: {
             Text("Agents on the web")
         } footer: {
-            Text("Each agent gets its own token, so you can remove one without the others. The relay passes requests to this Mac and keeps none of them; what agents read goes to their AI service.")
+            Text("Each agent gets its own key, so you can remove one without the others. The relay passes requests to this Mac and keeps none of them; what agents read goes to their AI service.")
         }
         .sheet(isPresented: $adding) { AddRelayConnectorSheet() }
         .confirmationDialog("Get a new address?", isPresented: $confirmNewAddress) {
@@ -723,56 +723,206 @@ struct RelaySettingsSection: View {
     }
 }
 
-/// Names a connector, then shows its token once, with how to add it to Grok Bot.
+/// The kinds of agent that reach Minutes through the relay, each with how to
+/// add Minutes to it. All take the address and the token as a bearer token.
+enum WebAgent: String, CaseIterable, Identifiable {
+    case grokBot, xai, openAI, claudeAPI, n8n, other
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .grokBot: return "Grok Bot"
+        case .xai: return "xAI API"
+        case .openAI: return "OpenAI API"
+        case .claudeAPI: return "Claude API"
+        case .n8n: return "n8n"
+        case .other: return "Other"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .grokBot: return "xAI's agent app"
+        case .xai: return "Grok in your own code"
+        case .openAI: return "Responses API"
+        case .claudeAPI: return "MCP connector"
+        case .n8n: return "Workflows"
+        case .other: return "Any MCP app"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .grokBot: return "sparkles"
+        case .xai: return "chevron.left.forwardslash.chevron.right"
+        case .openAI: return "circle.hexagongrid"
+        case .claudeAPI: return "asterisk"
+        case .n8n: return "point.3.connected.trianglepath.dotted"
+        case .other: return "puzzlepiece.extension"
+        }
+    }
+
+    /// The steps, in the agent's own words.
+    var steps: [String] {
+        switch self {
+        case .grokBot:
+            return ["In the Grok Bot app on your Mac, open Connect apps › Add a custom connector.",
+                    "Choose Remote HTTPS, name it Minutes and paste the address as the server URL.",
+                    "Under HTTP headers, paste the header. Then click Add plugin."]
+        case .xai:
+            return ["Add Minutes to the tools of your request to the Responses API, as in the example.",
+                    "Ask about your meetings: Grok calls Minutes while it answers."]
+        case .openAI:
+            return ["Add a tool of type “mcp” to your Responses API request: the address as server_url, server_label “minutes”.",
+                    "Send the header with it (headers: Authorization). Calls need approval unless you set require_approval to “never”."]
+        case .claudeAPI:
+            return ["Add Minutes to mcp_servers in your Messages API request: the address as url, the key as authorization_token.",
+                    "Add an mcp_toolset tool for it (see Anthropic's MCP connector docs for the beta header)."]
+        case .n8n:
+            return ["Add an MCP Client Tool to your AI Agent node.",
+                    "Paste the address as the endpoint, choose HTTP Streamable, and Bearer Auth with the key."]
+        case .other:
+            return ["Add an MCP server that connects over HTTP (“Streamable HTTP”).",
+                    "Paste the address as its URL, and the key as a bearer token (the Authorization header)."]
+        }
+    }
+
+    /// A ready-to-paste example, where one helps.
+    func example(address: String, token: String) -> String? {
+        switch self {
+        case .xai:
+            return """
+            "tools": [{
+              "type": "mcp",
+              "server_url": "\(address)",
+              "server_label": "minutes",
+              "authorization": "\(token)"
+            }]
+            """
+        default:
+            return nil
+        }
+    }
+}
+
+/// Add a connector in two steps: pick the agent, then copy what it needs.
+/// The key is shown once.
 struct AddRelayConnectorSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
-    @State private var name = "Grok Bot"
+    @State private var agent: WebAgent = .grokBot
+    @State private var name = ""
     @State private var token: String?
     @State private var copied: String?
+    /// Self-test pictures: the second step with a made-up address and key.
+    private let previewAddress: String?
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if let token, let address = app.relay.address {
-                Text("Add “\(name)” to the agent").font(.headline)
-                Text("In Grok Bot: Connect apps › Add a custom connector › Remote HTTPS. Paste the address as the server URL and the header under HTTP headers. Other agents: the address is an MCP server (Streamable HTTP) with a bearer token.")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                copyRow("Server URL", address.absoluteString)
-                copyRow("Header", "Authorization: Bearer \(token)")
-                copyRow("Token", token)
-                Text("Copy the token now: Minutes doesn't keep it. If it's lost, remove this connector and add a new one.")
-                    .font(.caption).foregroundStyle(.orange)
-                HStack {
-                    Spacer()
-                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
-                }
-            } else {
-                Text("Add a connector").font(.headline)
-                TextField("Name", text: $name, prompt: Text("Grok Bot"))
-                Text("The name shows in the access log, where you can also block it.")
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Spacer()
-                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                    Button("Add") {
-                        token = app.relay.addConnector(named: name)
-                        name = app.relay.connectors.last?.name ?? name
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(name.trimmed.isEmpty)
-                }
-            }
+    init(preview: (agent: WebAgent, address: String, token: String)? = nil) {
+        previewAddress = preview?.address
+        if let preview {
+            _agent = State(initialValue: preview.agent)
+            _token = State(initialValue: preview.token)
+            _name = State(initialValue: preview.agent.title)
         }
-        .padding(20)
-        .frame(width: 520)
     }
 
-    private func copyRow(_ label: String, _ value: String) -> some View {
-        HStack {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if let token, let address = previewAddress ?? app.relay.address?.absoluteString {
+                added(address, token)
+            } else {
+                choose
+            }
+        }
+        .padding(22)
+        .frame(width: 560)
+    }
+
+    private var choose: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Connect an agent on the web").font(.headline)
+                Text("Pick the agent. Minutes makes a private address and key for it, which you paste into the agent.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
+                ForEach(WebAgent.allCases) { choice in
+                    Button { agent = choice } label: {
+                        VStack(spacing: 6) {
+                            Image(systemName: choice.icon).font(.system(size: 18, weight: .medium))
+                            Text(choice.title).font(.system(size: 13, weight: .semibold))
+                            Text(choice.subtitle).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 78)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(agent == choice ? Color.accentColor.opacity(0.14) : Color(nsColor: .controlBackgroundColor)))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(agent == choice ? Color.accentColor : Color.primary.opacity(0.1), lineWidth: agent == choice ? 2 : 1))
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Continue") { add() }.keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private func added(_ address: String, _ token: String) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Add Minutes to \(agent.title)").font(.headline)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(agent.steps.enumerated()), id: \.offset) { index, step in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("\(index + 1).").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                        Text(step).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            VStack(spacing: 8) {
+                copyRow("Address", address)
+                if agent == .grokBot || agent == .openAI || agent == .other {
+                    copyRow("Header", "Authorization: Bearer \(token)")
+                }
+                copyRow("Key", token)
+                if let example = agent.example(address: address, token: token) {
+                    copyRow("Example", example, multiline: true)
+                }
+            }
+            Label("Copy the key now: Minutes doesn't keep it. Lost it? Remove “\(name)” in Settings and add it again.",
+                  systemImage: "key.fill")
+                .font(.caption).foregroundStyle(.orange)
+            HStack {
+                Text("Works while Minutes is open and your Mac is awake.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private func add() {
+        // Connecting an agent turns on what it needs.
+        UserDefaults.standard.set(true, forKey: AgentSettings.Key.access)
+        UserDefaults.standard.set(true, forKey: RelaySettings.Key.enabled)
+        token = app.relay.addConnector(named: agent.title)
+        name = app.relay.connectors.last?.name ?? agent.title
+    }
+
+    private func copyRow(_ label: String, _ value: String, multiline: Bool = false) -> some View {
+        HStack(alignment: multiline ? .top : .center) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label).font(.caption).foregroundStyle(.secondary)
-                Text(value).font(.callout.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                Text(value)
+                    .font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(multiline ? nil : 1)
+                    .truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: multiline)
             }
             Spacer()
             Button(copied == label ? "Copied" : "Copy") {
@@ -781,5 +931,7 @@ struct AddRelayConnectorSheet: View {
                 copied = label
             }
         }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
     }
 }
