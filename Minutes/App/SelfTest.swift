@@ -12,6 +12,7 @@ import Network
 ///   Minutes --selftest-relabel call.wav [--engine parakeet-ultra]
 ///   Minutes --selftest-people first.wav second.wav [other.wav…] [--engine parakeet-ultra]
 ///   Minutes --selftest-files meeting.json [--out dir]  (every notes/transcript format, rename cleanup, moving folders)
+///   Minutes --selftest-delete-meeting            (Trash and reopen disposable meeting folders)
 ///   Minutes --selftest-popular                  (top 10 on Hugging Face)
 ///   Minutes --selftest-echo [them.wav me.wav] [--engine parakeet-ultra]  (echo removal; with two
 ///                                               recordings, a call on speakers where your mic hears them)
@@ -46,6 +47,8 @@ enum SelfTest {
         } else if let i = args.firstIndex(of: "--selftest-files"), i + 1 < args.count {
             let path = args[i + 1]
             run { try await filesTest(path) }
+        } else if args.contains("--selftest-delete-meeting") {
+            run { try await deleteMeetingTest() }
         } else if args.contains("--selftest-dictation-text") {
             run { try await dictationTextTest() }
         } else if let i = args.firstIndex(of: "--selftest-dictation"), i + 1 < args.count {
@@ -884,47 +887,84 @@ enum SelfTest {
         out("claude code: " + AgentSetup.snippet(.claudeCode))
     }
 
-    /// Every Settings page in its sidebar, light and dark. The selected page is
-    /// put back where it was afterwards.
     @MainActor static func settingsRender(_ dir: String) async throws {
         guard let app = AppModel.shared else { throw LLMError.notConfigured("No app model") }
         let folder = URL(fileURLWithPath: dir, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let oldTab = UserDefaults.standard.object(forKey: SettingsView.tabKey)
-        defer {
-            if let oldTab { UserDefaults.standard.set(oldTab, forKey: SettingsView.tabKey) }
-            else { UserDefaults.standard.removeObject(forKey: SettingsView.tabKey) }
+        let suite = "com.devenio.Minutes.settings-test.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw LLMError.notConfigured("Couldn't create temporary settings")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        func sidebar(in view: NSView) -> NSTableView? {
+            if let table = view as? NSTableView { return table }
+            for child in view.subviews {
+                if let table = sidebar(in: child) { return table }
+            }
+            return nil
         }
 
-        func draw(_ view: SettingsView, dark: Bool, _ name: String) async throws {
+        func click(_ row: Int, in table: NSTableView, window: NSWindow) throws {
+            let bounds = table.rect(ofRow: row)
+            let point = table.convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                    timestamp: ProcessInfo.processInfo.systemUptime,
+                                                    windowNumber: window.windowNumber, context: nil,
+                                                    eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) else {
+                    throw LLMError.notConfigured("Couldn't click Settings row \(row)")
+                }
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
+
+        let pages = SettingsPage.allCases
+        defaults.set(SettingsPage.integrations.rawValue, forKey: SettingsView.tabKey)
+        for dark in [false, true] {
             let size = CGSize(width: 900, height: 680)
             let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -6000, y: -6000), size: size),
-                                  styleMask: [.borderless], backing: .buffered, defer: false)
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            let host = NSHostingView(rootView: view.environment(app).background(Color(nsColor: .windowBackgroundColor)))
+            let host = NSHostingView(rootView: SettingsView()
+                .defaultAppStorage(defaults)
+                .environment(app)
+                .background(Color(nsColor: .windowBackgroundColor)))
             host.frame = NSRect(origin: .zero, size: size)
             window.contentView = host
-            window.orderFrontRegardless()
+            window.makeKeyAndOrderFront(nil)
+            defer { window.orderOut(nil) }
             try await Task.sleep(for: .milliseconds(1200))
-            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
-                throw LLMError.notConfigured("Couldn't draw \(name)")
+            guard let table = sidebar(in: host) else {
+                throw LLMError.notConfigured("Missing Settings sidebar")
             }
-            host.cacheDisplay(in: host.bounds, to: rep)
-            guard let png = rep.representation(using: .png, properties: [:]) else {
-                throw LLMError.notConfigured("Couldn't draw \(name)")
+            let rows = (0..<table.numberOfRows).filter { row in
+                table.rowView(atRow: row, makeIfNecessary: true)?.isGroupRowStyle == false
             }
-            try png.write(to: folder.appendingPathComponent(name))
-            window.orderOut(nil)
-            out("wrote \(name)")
-        }
-
-        let pages = ["general", "recording", "dictation", "storage", "detection",
-                     "calendars", "people", "ai", "models", "agents", "integrations"]
-        for dark in [false, true] {
-            for page in pages {
-                UserDefaults.standard.set(page, forKey: SettingsView.tabKey)
-                try await draw(SettingsView(), dark: dark, "settings-\(page)\(dark ? "-dark" : "").png")
+            guard rows.count == pages.count else {
+                throw LLMError.notConfigured("Found \(rows.count) Settings pages, expected \(pages.count)")
+            }
+            guard table.selectedRow == rows.last, window.title == SettingsPage.integrations.title else {
+                throw LLMError.notConfigured("Settings didn't open with Send to selected")
+            }
+            for (row, page) in zip(rows, pages) {
+                try click(row, in: table, window: window)
+                try await Task.sleep(for: .milliseconds(500))
+                let selected = defaults.string(forKey: SettingsView.tabKey)
+                guard table.selectedRow == row, selected == page.rawValue, window.title == page.title else {
+                    throw LLMError.notConfigured("Clicked \(page.title) but got row \(table.selectedRow), page \(selected ?? "none"), title \(window.title)")
+                }
+                let name = "settings-\(page.rawValue)\(dark ? "-dark" : "").png"
+                guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+                    throw LLMError.notConfigured("Couldn't draw \(name)")
+                }
+                host.cacheDisplay(in: host.bounds, to: rep)
+                guard let png = rep.representation(using: .png, properties: [:]) else {
+                    throw LLMError.notConfigured("Couldn't draw \(name)")
+                }
+                try png.write(to: folder.appendingPathComponent(name))
+                out("wrote \(name)")
             }
         }
     }
@@ -1748,6 +1788,100 @@ enum SelfTest {
         guard everythingOK else { throw LLMError.notConfigured("Moving everything went wrong") }
         guard meetingsOK else { throw LLMError.notConfigured("Moving only the meetings went wrong") }
         guard stayOK else { throw LLMError.notConfigured("Switching without moving went wrong") }
+    }
+
+    @MainActor
+    static func deleteMeetingTest() async throws {
+        let files = FileManager.default
+        let fixture = files.temporaryDirectory.appendingPathComponent("minutes-delete-\(UUID().uuidString)", isDirectory: true)
+        let root = fixture.appendingPathComponent("Meetings", isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: fixture) }
+
+        let cloudRoot = fixture.appendingPathComponent("Library/CloudStorage/Synced/Meetings", isDirectory: true)
+        let localRoot = fixture.appendingPathComponent("Library/CloudStorageBackup/Meetings", isDirectory: true)
+        guard MeetingStore.isInCloudStorage(cloudRoot, home: fixture),
+              !MeetingStore.isInCloudStorage(localRoot, home: fixture) else {
+            throw LLMError.notConfigured("Couldn't distinguish cloud storage from a regular folder")
+        }
+
+        let originalStore = MeetingStore(rootURL: root)
+        let meeting = originalStore.create(title: "Meeting to delete")
+        let originalFolder = originalStore.folder(for: meeting.id)
+        let renamedFolder = root.appendingPathComponent("Renamed meeting \(UUID().uuidString)", isDirectory: true)
+        let audio = Data("synthetic audio".utf8)
+        try audio.write(to: originalFolder.appendingPathComponent("me-test.caf"))
+        try files.moveItem(at: originalFolder, to: renamedFolder)
+
+        let store = MeetingStore(rootURL: root)
+        store.selectedID = meeting.id
+        store.saveNow(meeting.id)
+        store.mutate(meeting.id) { $0.notes = "A pending edit" }
+        guard case .trash(let trashed?) = try store.delete(meeting.id) else {
+            throw LLMError.notConfigured("The renamed meeting wasn't moved to Trash")
+        }
+        defer { try? files.removeItem(at: trashed) }
+        guard store[meeting.id] == nil, store.selectedID == nil,
+              try Data(contentsOf: trashed.appendingPathComponent("me-test.caf")) == audio,
+              files.fileExists(atPath: trashed.appendingPathComponent("meeting.json").path) else {
+            throw LLMError.notConfigured("Trashing the meeting didn't preserve its files or clear the selection")
+        }
+        originalStore.saveAll()
+        try await Task.sleep(for: .seconds(2.1))
+        guard !files.fileExists(atPath: renamedFolder.path), !files.fileExists(atPath: originalFolder.path),
+              MeetingStore(rootURL: root)[meeting.id] == nil else {
+            throw LLMError.notConfigured("The deleted meeting returned after pending saves or reload")
+        }
+        out("Renamed meeting and its audio moved to Trash and stayed gone after reload")
+
+        let missing = store.create(title: "Already removed")
+        try files.removeItem(at: store.folder(for: missing.id))
+        guard try store.delete(missing.id) == nil, store[missing.id] == nil else {
+            throw LLMError.notConfigured("An already-removed meeting stayed in the list")
+        }
+
+        let unavailable = store.create(title: "On unavailable storage")
+        let movedRoot = fixture.appendingPathComponent("Unavailable", isDirectory: true)
+        try files.moveItem(at: root, to: movedRoot)
+        do {
+            try store.delete(unavailable.id)
+            throw LLMError.notConfigured("Deletion succeeded while the meetings folder was unavailable")
+        } catch MeetingStore.DeletionError.unavailable {
+            guard store[unavailable.id] != nil, store.selectedID == unavailable.id else {
+                throw LLMError.notConfigured("A failed deletion removed the selected meeting")
+            }
+        }
+        try files.moveItem(at: movedRoot, to: root)
+        guard case .trash(let retried?) = try store.delete(unavailable.id), store[unavailable.id] == nil else {
+            throw LLMError.notConfigured("Couldn't retry deletion after the meetings folder returned")
+        }
+        defer { try? files.removeItem(at: retried) }
+        out("Unavailable folder kept the meeting selected and deletion succeeded after reconnecting")
+
+        let recoverable = store.create(title: "On storage without Trash")
+        let source = store.folder(for: recoverable.id)
+        try audio.write(to: source.appendingPathComponent("me-test.caf"))
+        let recoveryFolder = root.appendingPathComponent("Recently Deleted", isDirectory: true)
+        let occupied = recoveryFolder.appendingPathComponent(source.lastPathComponent, isDirectory: true)
+        try files.createDirectory(at: occupied, withIntermediateDirectories: true)
+        let earlierCopy = occupied.appendingPathComponent("keep.txt")
+        try Data("previous deletion".utf8).write(to: earlierCopy)
+
+        guard case .recentlyDeleted(let recovered) = try store.delete(recoverable.id, trash: { _ in
+            throw CocoaError(.fileReadUnknown)
+        }) else {
+            throw LLMError.notConfigured("Couldn't move the meeting to Recently Deleted")
+        }
+        guard recovered != occupied, files.fileExists(atPath: earlierCopy.path),
+              try Data(contentsOf: recovered.appendingPathComponent("me-test.caf")) == audio,
+              !files.fileExists(atPath: source.path), MeetingStore(rootURL: root)[recoverable.id] == nil else {
+            throw LLMError.notConfigured("Fallback replaced a previous copy, lost audio, or left a meeting in the list")
+        }
+        try files.moveItem(at: recovered, to: source)
+        guard MeetingStore(rootURL: root)[recoverable.id]?.title == recoverable.title else {
+            throw LLMError.notConfigured("The meeting couldn't be restored from Recently Deleted")
+        }
+        out("Unavailable Trash fell back to Recently Deleted and the meeting was recoverable")
     }
 
     static func dictationTextTest() async throws {

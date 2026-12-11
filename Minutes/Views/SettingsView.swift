@@ -32,7 +32,7 @@ struct SettingsView: View {
                         ForEach(group.pages) { page in
                             Label(page.title, systemImage: page.symbol)
                                 .lineLimit(1)
-                                .tag(Optional(page))
+                                .tag(page)
                         }
                     }
                 }
@@ -79,7 +79,7 @@ struct SettingsView: View {
     }
 }
 
-private enum SettingsPage: String, CaseIterable, Identifiable {
+enum SettingsPage: String, CaseIterable, Identifiable {
     case general, recording, dictation, storage
     case detection, calendars, people
     case ai, models
@@ -296,7 +296,7 @@ struct GeneralSettingsView: View {
         } header: {
             Text("Meetings folder")
         } footer: {
-            Text("Each meeting has its own folder here, with meeting.json (what Minutes reads) and any audio.")
+            Text("Each meeting has its own folder here, with meeting.json and any audio. On cloud storage or when macOS Trash is unavailable, deleted meetings go to Recently Deleted here. To restore one, move its folder back and reopen Minutes.")
         }
         Section {
             Picker("Save notes as", selection: $notesFormat) {

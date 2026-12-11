@@ -175,7 +175,7 @@ struct AutomaticRecordingCleanupSettings: View {
         } header: {
             Text("Automatic recording cleanup")
         } footer: {
-            Text("Applies to new recordings started automatically here. Recordings with your notes are kept. Discarded recordings go to Trash and appear below in Recent activity.")
+            Text("Applies to new recordings started automatically here. Recordings with your notes are kept. Recover discarded recordings from Trash or the Recently Deleted folder in your meetings folder. See Recent activity below.")
         }
     }
 }

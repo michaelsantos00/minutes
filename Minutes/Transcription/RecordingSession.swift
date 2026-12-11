@@ -93,7 +93,7 @@ final class RecordingSession {
     func isActive(_ id: UUID) -> Bool { isBusy && meetingID == id }
 
     func start(meetingID id: UUID, store: MeetingStore, automaticallyStarted: Bool = false) async {
-        guard phase == .idle else { return }
+        guard phase == .idle, store[id] != nil else { return }
         self.store = store
         self.automaticallyStarted = automaticallyStarted
         meetingID = id

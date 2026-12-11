@@ -149,12 +149,18 @@ final class AppModel {
         if let meeting = store[id],
            let reason = settings.automaticRecordingFilter.discardReason(for: meeting, automaticallyStarted: recording.automaticallyStarted) {
             recording.removeTemporaryAudio()
-            meetingEnd.dismissStoppedCard(for: id)
             let duration = Fmt.clock(meeting.duration)
-            if store.delete(id) {
-                detector.record("Moved an automatic recording to Trash (\(duration), \(reason.rawValue))")
-            } else {
-                detector.record("Kept an automatic recording (\(duration)) because it couldn't be moved to Trash")
+            do {
+                let destination = try store.delete(id)
+                meetingEnd.dismissStoppedCard(for: id)
+                let message = switch destination {
+                case .trash: "Moved an automatic recording to Trash"
+                case .recentlyDeleted: "Moved an automatic recording to Recently Deleted"
+                case nil: "The automatic recording’s folder was already gone"
+                }
+                detector.record("\(message) (\(duration), \(reason.rawValue))")
+            } catch {
+                detector.record("Couldn’t delete an automatic recording (\(duration)). \(error.localizedDescription)")
             }
             return
         }
@@ -395,9 +401,11 @@ final class AppModel {
             NSSound.beep()
             return
         }
-        if !store.delete(id) {
-            alertTitle = "Couldn't Move Meeting to Trash"
-            alertMessage = "Check that the meetings folder is available and try again."
+        do {
+            try store.delete(id)
+            meetingEnd.dismissStoppedCard(for: id)
+        } catch {
+            showAlert("Couldn't Delete Meeting", error.localizedDescription)
         }
     }
 
@@ -421,6 +429,7 @@ final class AppModel {
     }
 
     func revealInFinder(_ id: UUID) {
+        guard store[id] != nil else { return }
         NSWorkspace.shared.activateFileViewerSelecting([store.folder(for: id)])
     }
 }
