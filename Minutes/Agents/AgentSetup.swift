@@ -10,6 +10,7 @@ enum AgentSetup {
         case chatGPT
         case cursor
         case claudeCode
+        case museCode
         case vsCode
         case windsurf
         case raycast
@@ -24,6 +25,7 @@ enum AgentSetup {
             case .chatGPT: return "ChatGPT"
             case .cursor: return "Cursor"
             case .claudeCode: return "Claude Code"
+            case .museCode: return "Muse Code"
             case .vsCode: return "VS Code"
             case .windsurf: return "Windsurf"
             case .raycast: return "Raycast"
@@ -38,6 +40,7 @@ enum AgentSetup {
             case .chatGPT: return "Mac app & Codex"
             case .cursor: return "AI code editor"
             case .claudeCode: return "Terminal coding agent"
+            case .museCode: return "Meta terminal agent"
             case .vsCode: return "Copilot MCP"
             case .windsurf: return "AI code editor"
             case .raycast: return "Mac launcher AI"
@@ -52,6 +55,7 @@ enum AgentSetup {
             case .chatGPT: return "bubble.left.and.bubble.right"
             case .cursor: return "cursorarrow.rays"
             case .claudeCode: return "terminal"
+            case .museCode: return "terminal.fill"
             case .vsCode: return "chevron.left.forwardslash.chevron.right"
             case .windsurf: return "wind"
             case .raycast: return "magnifyingglass.circle"
@@ -69,7 +73,7 @@ enum AgentSetup {
             case .vsCode: return ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"]
             case .windsurf: return ["com.exafunction.windsurf"]
             case .raycast: return ["com.raycast.macos"]
-            case .claudeCode, .geminiCLI, .other: return []
+            case .claudeCode, .museCode, .geminiCLI, .other: return []
             }
         }
 
@@ -78,6 +82,7 @@ enum AgentSetup {
             switch self {
             case .chatGPT: return ["codex"]
             case .claudeCode: return ["claude"]
+            case .museCode: return ["muse"]
             case .geminiCLI: return ["gemini"]
             default: return []
             }
@@ -93,6 +98,8 @@ enum AgentSetup {
                 return home.appendingPathComponent(".codex/config.toml")
             case .cursor:
                 return home.appendingPathComponent(".cursor/mcp.json")
+            case .museCode:
+                return home.appendingPathComponent(".config/muse/settings.json")
             case .vsCode:
                 return home.appendingPathComponent(".copilot/mcp-config.json")
             case .windsurf:
@@ -143,6 +150,8 @@ enum AgentSetup {
             case .claudeCode:
                 return fm.fileExists(atPath: home.appendingPathComponent(".claude.json").path)
                     || fm.fileExists(atPath: home.appendingPathComponent(".claude").path)
+            case .museCode:
+                return fm.fileExists(atPath: home.appendingPathComponent(".config/muse/settings.json").path)
             case .vsCode:
                 return fm.fileExists(atPath: home.appendingPathComponent(".copilot/mcp-config.json").path)
             case .windsurf:
@@ -162,6 +171,7 @@ enum AgentSetup {
             case .chatGPT: return ["codex", "codex-mcp-client", "chatgpt", "openai-codex"]
             case .cursor: return ["cursor-vscode", "cursor"]
             case .claudeCode: return ["claude-code"]
+            case .museCode: return ["muse-code", "muse-cli"]
             case .vsCode: return ["visual studio code", "vscode", "github-copilot", "copilot", "copilot-cli"]
             case .windsurf: return ["windsurf", "codeium"]
             case .raycast: return ["raycast"]
@@ -244,7 +254,12 @@ enum AgentSetup {
         }
         var config = try readJSONConfig(url) ?? [:]
         var servers = config["mcpServers"] as? [String: Any] ?? [:]
-        servers[serverName] = ["command": executable, "args": ["--mcp"]]
+        if client == .museCode {
+            if config["schema_version"] == nil { config["schema_version"] = 1 }
+            servers[serverName] = ["type": "stdio", "command": executable, "args": ["--mcp"]]
+        } else {
+            servers[serverName] = ["command": executable, "args": ["--mcp"]]
+        }
         config["mcpServers"] = servers
         let data = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         try writeConfigData(data, to: url, createFolder: file != nil || client.isInstalled)
@@ -271,6 +286,8 @@ enum AgentSetup {
         switch client {
         case .claudeCode:
             return "claude mcp add --scope user \(serverName) -- \(shellQuoted(path)) --mcp"
+        case .museCode:
+            return "muse mcp add \(serverName) --user -- \(shellQuoted(path)) --mcp"
         case .chatGPT:
             return "[mcp_servers.\(serverName)]\ncommand = \(tomlQuoted(path))\nargs = [\"--mcp\"]\n"
         default:

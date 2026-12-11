@@ -860,6 +860,17 @@ enum SelfTest {
         let afterTOML = String(decoding: try Data(contentsOf: toml), as: UTF8.self)
         try check(!AgentSetup.isConnected(.chatGPT, file: toml) && afterTOML.contains("[mcp_servers.other]") && afterTOML.contains("# User settings"),
                   "chatGPT TOML: disconnect removes only Minutes")
+
+        // Muse Code JSON config: keeps schema_version & sets type=stdio.
+        let museCfg = root.appendingPathComponent("muse-settings.json")
+        try AgentSetup.connect(.museCode, file: museCfg)
+        try check(AgentSetup.isConnected(.museCode, file: museCfg), "museCode JSON: Minutes is connected")
+        let museWritten = try JSONSerialization.jsonObject(with: Data(contentsOf: museCfg)) as? [String: Any] ?? [:]
+        let museEntry = (museWritten["mcpServers"] as? [String: Any])?[AgentSetup.serverName] as? [String: Any]
+        try check(museWritten["schema_version"] as? Int == 1 && museEntry?["type"] as? String == "stdio",
+                  "museCode JSON: has schema_version=1 and type=stdio")
+        try AgentSetup.disconnect(.museCode, file: museCfg)
+        try check(!AgentSetup.isConnected(.museCode, file: museCfg), "museCode JSON: disconnect removes Minutes")
         out("claude code: " + AgentSetup.snippet(.claudeCode))
     }
 
@@ -923,7 +934,7 @@ enum SelfTest {
             transcripts: true,
             connectedLocal: [.claudeDesktop],
             installedLocal: [.claudeDesktop, .chatGPT, .cursor, .claudeCode],
-            grokBotInstalled: true,
+            installedWebApps: [.grokBot, .muse],
             relayOn: true,
             relayState: .connected,
             relayAddress: URL(string: address),
@@ -937,14 +948,14 @@ enum SelfTest {
             try await draw(AgentsSettingsView(preview: AgentsSettingsView.PreviewState(access: false)),
                            size: CGSize(width: 760, height: 320), dark: dark, "agents-settings-off\(suffix).png")
             try await draw(AgentsSettingsView(preview: sampleAgentsState),
-                           size: CGSize(width: 760, height: 730), dark: dark, "agents-settings\(suffix).png")
+                           size: CGSize(width: 760, height: 780), dark: dark, "agents-settings\(suffix).png")
             try await draw(ConnectAgentSheet(previewCustomRemote: false),
-                           size: CGSize(width: 540, height: 610), dark: dark, "add-agent\(suffix).png")
+                           size: CGSize(width: 540, height: 640), dark: dark, "add-agent\(suffix).png")
             try await draw(ConnectAgentSheet(previewCustomRemote: true),
                            size: CGSize(width: 540, height: 270), dark: dark, "add-agent-custom\(suffix).png")
-            for agent in [WebAgent.grokBot, .grokWeb, .xai] {
+            for agent in [WebAgent.grokBot, .muse, .claudeDuet, .grokWeb, .xai] {
                 try await draw(ConnectAgentSheet(preview: (agent, address, "mnt_" + String(repeating: "x", count: 43))),
-                               size: CGSize(width: 540, height: agent == .grokWeb ? 470 : 340), dark: dark, "add-agent-\(agent.rawValue)\(suffix).png")
+                               size: CGSize(width: 540, height: agent.prefersDirectFields ? 480 : 340), dark: dark, "add-agent-\(agent.rawValue)\(suffix).png")
             }
             try await draw(AgentActivitySheet(entries: Array(sampleLedger.log.reversed()), onClear: {}),
                            size: CGSize(width: 540, height: 420), dark: dark, "agents-activity\(suffix).png")

@@ -1333,13 +1333,13 @@ private struct AgentsPage: View {
             return [.local(.claudeDesktop), .local(.chatGPT), .web(.grokBot), .local(.cursor)]
         }
         let candidates: [ConnectableAgent] = [
-            .local(.claudeDesktop), .local(.chatGPT), .web(.grokBot), .local(.cursor),
-            .local(.claudeCode), .local(.vsCode), .local(.windsurf),
+            .local(.claudeDesktop), .local(.chatGPT), .web(.grokBot), .web(.muse), .local(.cursor),
+            .local(.claudeCode), .local(.museCode), .local(.vsCode), .local(.windsurf),
         ]
         let detected = candidates.filter { agent in
             switch agent {
             case .local(let client): return client.isInstalled
-            case .web(.grokBot): return WebAgent.grokBot.appInstalled
+            case .web(let web): return web.appInstalled
             default: return false
             }
         }
@@ -1357,7 +1357,7 @@ private struct AgentsPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             PageTitle("Use your meetings with AI",
-                      "Ask Claude, ChatGPT, Grok Bot, Cursor and other AI apps about your meetings — like “what did we decide about pricing?” Read-only, and private meetings stay hidden.")
+                      "Ask Claude, ChatGPT, Grok Bot, Muse, Cursor and other AI apps about your meetings — like “what did we decide about pricing?” Read-only, and private meetings stay hidden.")
             SetupRow(icon: "sparkle.magnifyingglass", title: "Let AI apps read your meetings",
                      detail: "Off until you turn it on. Change it any time in Settings › Integrations.",
                      status: on ? .done : .off) {

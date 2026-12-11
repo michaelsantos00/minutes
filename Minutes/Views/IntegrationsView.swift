@@ -484,7 +484,7 @@ struct AgentsSettingsView: View {
         var transcripts: Bool = true
         var connectedLocal: Set<AgentSetup.Client> = []
         var installedLocal: Set<AgentSetup.Client> = []
-        var grokBotInstalled: Bool = false
+        var installedWebApps: Set<WebAgent> = []
         var relayOn: Bool = false
         var relayState: AgentRelay.State = .off
         var relayAddress: URL? = nil
@@ -533,7 +533,7 @@ struct AgentsSettingsView: View {
     @State private var ledger = AgentLedger()
     @State private var connectedLocal: Set<AgentSetup.Client> = []
     @State private var installedLocal: Set<AgentSetup.Client> = []
-    @State private var grokBotInstalled = false
+    @State private var installedWebApps: Set<WebAgent> = []
     @State private var ledgerUnreadable = false
     @State private var notice: (text: String, isError: Bool)?
     @State private var sheetTarget: SheetTarget?
@@ -556,7 +556,7 @@ struct AgentsSettingsView: View {
     private var activeLedger: AgentLedger { preview?.ledger ?? ledger }
     private var activeConnectedLocal: Set<AgentSetup.Client> { preview?.connectedLocal ?? connectedLocal }
     private var activeInstalledLocal: Set<AgentSetup.Client> { preview?.installedLocal ?? installedLocal }
-    private var activeGrokBotInstalled: Bool { preview?.grokBotInstalled ?? grokBotInstalled }
+    private var activeInstalledWebApps: Set<WebAgent> { preview?.installedWebApps ?? installedWebApps }
     private var isLedgerUnreadable: Bool { preview?.ledgerUnreadable ?? ledgerUnreadable }
 
     private var accessBinding: Binding<Bool> {
@@ -777,13 +777,13 @@ struct AgentsSettingsView: View {
 
     /// Apps detected as installed on this Mac that aren't connected yet.
     private var detectedUnconnected: [ConnectableAgent] {
-        let hasGrokBotConnector = relayConnectors.contains { WebAgent.infer(fromConnectorName: $0.name) == .grokBot }
+        let connectedWeb = Set(relayConnectors.map { WebAgent.infer(fromConnectorName: $0.name) })
         return ConnectableAgent.quickDetectOrder.filter { agent in
             switch agent {
             case .local(let client):
                 return activeInstalledLocal.contains(client) && !activeConnectedLocal.contains(client)
-            case .web(.grokBot):
-                return activeGrokBotInstalled && !hasGrokBotConnector
+            case .web(let web):
+                return activeInstalledWebApps.contains(web) && !connectedWeb.contains(web)
             default:
                 return false
             }
@@ -1042,7 +1042,7 @@ struct AgentsSettingsView: View {
         ledger = loaded ?? AgentLedger()
         connectedLocal = Set(AgentSetup.Client.allCases.filter { $0.statusFile != nil && AgentSetup.isConnected($0) })
         installedLocal = Set(AgentSetup.Client.allCases.filter(\.isInstalled))
-        grokBotInstalled = WebAgent.grokBot.appInstalled
+        installedWebApps = Set([WebAgent.grokBot, .muse].filter(\.appInstalled))
     }
 }
 
@@ -1141,7 +1141,7 @@ struct AgentActivitySheet: View {
 /// Agents that connect to Minutes through the cloud relay (Streamable HTTP +
 /// Bearer token), each with its own setup prompt and manual steps.
 enum WebAgent: String, CaseIterable, Identifiable {
-    case grokBot, grokWeb, perplexity, n8n, xai, openAI, claudeAPI, other
+    case claudeDuet, grokBot, grokWeb, muse, perplexity, n8n, xai, openAI, claudeAPI, other
     var id: String { rawValue }
 
     /// Templates offered inside "API or Remote Agent".
@@ -1149,8 +1149,10 @@ enum WebAgent: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .claudeDuet: return "Claude Duet"
         case .grokBot: return "Grok Bot"
         case .grokWeb: return "Grok (Web)"
+        case .muse: return "Muse"
         case .perplexity: return "Perplexity"
         case .n8n: return "n8n"
         case .xai: return "xAI API"
@@ -1171,8 +1173,10 @@ enum WebAgent: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
+        case .claudeDuet: return "Claude.ai, Duet & mobile"
         case .grokBot: return "xAI agent app"
         case .grokWeb: return "grok.com connectors"
+        case .muse: return "Meta personal agent"
         case .perplexity: return "Custom MCP connector"
         case .n8n: return "Workflow automation"
         case .xai: return "Grok Responses API"
@@ -1184,8 +1188,10 @@ enum WebAgent: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
+        case .claudeDuet: return "asterisk"
         case .grokBot: return "sparkles"
         case .grokWeb: return "globe"
+        case .muse: return "wand.and.stars"
         case .perplexity: return "magnifyingglass"
         case .n8n: return "point.3.connected.trianglepath.dotted"
         case .xai: return "chevron.left.forwardslash.chevron.right"
@@ -1197,8 +1203,10 @@ enum WebAgent: String, CaseIterable, Identifiable {
 
     var tint: Color {
         switch self {
+        case .claudeDuet: return .orange
         case .grokBot: return .purple
         case .grokWeb: return .indigo
+        case .muse: return .blue
         case .perplexity: return .teal
         case .n8n: return .orange
         case .xai, .openAI, .claudeAPI, .other: return .secondary
@@ -1206,7 +1214,15 @@ enum WebAgent: String, CaseIterable, Identifiable {
     }
 
     var bundleIDs: [String] {
-        self == .grokBot ? ["com.anysphere.sand"] : []
+        switch self {
+        case .grokBot: return ["com.anysphere.sand"]
+        case .muse: return ["com.meta.endo"]
+        default: return []
+        }
+    }
+
+    var appURL: URL? {
+        AgentSetup.appURL(bundleIDs: bundleIDs)
     }
 
     var appIcon: NSImage? {
@@ -1216,8 +1232,10 @@ enum WebAgent: String, CaseIterable, Identifiable {
     /// Infers the agent kind from a saved connector name (e.g. "Grok Bot 2").
     static func infer(fromConnectorName name: String) -> WebAgent {
         let lower = name.trimmed.lowercased()
+        if lower.hasPrefix("claude duet") { return .claudeDuet }
         if lower.hasPrefix("grok bot") { return .grokBot }
         if lower == "grok" || lower.hasPrefix("grok ") || lower.hasPrefix("grok(") { return .grokWeb }
+        if lower == "muse" || (lower.hasPrefix("muse ") && !lower.hasPrefix("muse code")) { return .muse }
         if lower.hasPrefix("perplexity") { return .perplexity }
         if lower.hasPrefix("n8n") { return .n8n }
         if lower.hasPrefix("xai") { return .xai }
@@ -1227,14 +1245,16 @@ enum WebAgent: String, CaseIterable, Identifiable {
     }
 
     /// Whether this agent is primarily configured via a web/UI form (show URL &
-    /// header/key upfront) rather than pasting a coding prompt.
+    /// header/key upfront) rather than pasting a chat/coding prompt.
     var prefersDirectFields: Bool {
-        self == .grokWeb || self == .perplexity
+        self == .claudeDuet || self == .grokWeb || self == .perplexity
     }
 
     /// Web URL that opens the connector page directly, where one exists.
     var webLink: (title: String, url: URL)? {
         switch self {
+        case .claudeDuet:
+            return ("Open Claude Connectors", URL(string: "https://claude.ai/settings/connectors?modal=add-custom-connector&connectorName=Minutes")!)
         case .grokWeb:
             return ("Open grok.com/connectors", URL(string: "https://grok.com/connectors")!)
         default:
@@ -1245,6 +1265,10 @@ enum WebAgent: String, CaseIterable, Identifiable {
     /// The steps, in the agent's own words.
     var steps: [String] {
         switch self {
+        case .claudeDuet:
+            return ["Open Customize › Connectors › Add custom connector (this syncs to Claude Duet, claude.ai, and mobile).",
+                    "Name it Minutes and paste the server URL.",
+                    "Set sign-in to No sign-in, add Request header → Authorization: Bearer, and paste the key."]
         case .grokBot:
             return ["In Grok Bot, open Connect apps › Add a custom connector.",
                     "Choose Remote HTTPS, name it Minutes, and paste the address as the server URL.",
@@ -1253,6 +1277,10 @@ enum WebAgent: String, CaseIterable, Identifiable {
             return ["Open grok.com/connectors and click New Connector › Custom.",
                     "Choose Remote HTTPS, name it Minutes, and paste the server URL.",
                     "Under HTTP headers, paste the header and save."]
+        case .muse:
+            return ["Open a chat with Muse (on Mac, mobile, or agent.meta.ai).",
+                    "Paste the setup request so Muse creates a custom connector for Minutes.",
+                    "When Muse asks for the credential, confirm or paste the key into its secure store."]
         case .perplexity:
             return ["In Perplexity, open Connectors › Add custom › Add MCP connector.",
                     "Name it Minutes and paste the server URL.",
@@ -1282,10 +1310,14 @@ enum WebAgent: String, CaseIterable, Identifiable {
     func setupPrompt(address: String, token: String) -> String {
         let tools = "Its tools are read-only: list_meetings, get_meeting, search, list_action_items, get_new_meetings, list_people and recording_status."
         switch self {
+        case .claudeDuet:
+            return "Connect Minutes as a custom remote MCP connector in Claude (Customize › Connectors › Add custom connector): URL \(address), sign-in No sign-in, Request header Authorization: Bearer \(token). \(tools)"
         case .grokBot:
             return "Add a custom MCP server called Minutes at \(address) with the HTTP header Authorization: Bearer \(token). It's my meeting notes app, read-only. Once it's added, list my meetings from the last 7 days to check that it works."
         case .grokWeb:
             return "Connect Minutes as a custom Remote HTTPS MCP connector at grok.com/connectors: URL \(address), HTTP header Authorization: Bearer \(token). \(tools)"
+        case .muse:
+            return "Create a custom connector for Minutes, my meeting notes app (read-only). It's a remote MCP server (Streamable HTTP) at \(address) using the HTTP header Authorization: Bearer \(token). Once it's connected, list my meetings from the last 7 days to check that it works."
         case .perplexity:
             return "Connect Minutes as a custom remote MCP connector in Perplexity: URL \(address), authentication API Key / Bearer token \(token). \(tools)"
         case .xai:
@@ -1327,12 +1359,13 @@ enum WebAgent: String, CaseIterable, Identifiable {
         self == .grokBot ? URL(string: "grokbot://app/v1/settings?id=connected-apps") : nil
     }
 
-    /// Whether the app that opens `appLink` is installed.
+    /// Whether a desktop app for this cloud agent is installed on this Mac.
     var appInstalled: Bool {
-        guard self == .grokBot else { return false }
-        if AgentSetup.appURL(bundleIDs: bundleIDs) != nil { return true }
-        guard let probe = URL(string: "grokbot://app") else { return false }
-        return NSWorkspace.shared.urlForApplication(toOpen: probe) != nil
+        if appURL != nil { return true }
+        if self == .grokBot, let probe = URL(string: "grokbot://app") {
+            return NSWorkspace.shared.urlForApplication(toOpen: probe) != nil
+        }
+        return false
     }
 
     /// A ready-to-paste example, where one helps.
@@ -1370,9 +1403,9 @@ enum ConnectableAgent: Hashable, Identifiable {
         var agents: [ConnectableAgent] {
             switch self {
             case .assistants:
-                return [.local(.claudeDesktop), .local(.chatGPT), .web(.grokBot), .web(.grokWeb), .web(.perplexity)]
+                return [.local(.claudeDesktop), .web(.claudeDuet), .local(.chatGPT), .web(.grokBot), .web(.grokWeb), .web(.muse), .web(.perplexity)]
             case .coding:
-                return [.local(.cursor), .local(.claudeCode), .local(.vsCode), .local(.windsurf), .local(.raycast), .local(.geminiCLI)]
+                return [.local(.cursor), .local(.claudeCode), .local(.museCode), .local(.vsCode), .local(.windsurf), .local(.raycast), .local(.geminiCLI)]
             case .custom:
                 return [.web(.n8n), .local(.other), .customRemote]
             }
@@ -1384,8 +1417,10 @@ enum ConnectableAgent: Hashable, Identifiable {
         .local(.claudeDesktop),
         .local(.chatGPT),
         .web(.grokBot),
+        .web(.muse),
         .local(.cursor),
         .local(.claudeCode),
+        .local(.museCode),
         .local(.vsCode),
         .local(.windsurf),
         .local(.raycast),
@@ -1432,6 +1467,7 @@ enum ConnectableAgent: Hashable, Identifiable {
             case .chatGPT: return .green
             case .cursor: return .blue
             case .claudeCode: return .orange
+            case .museCode: return .blue
             case .vsCode: return .blue
             case .windsurf: return .teal
             case .raycast: return .red
@@ -1579,7 +1615,7 @@ struct ConnectAgentSheet: View {
                             }
 
                             if category == .assistants {
-                                Text("Claude.ai and ChatGPT on the web aren't supported yet — use their Mac apps above.")
+                                Text("ChatGPT on the web isn't supported yet — use the ChatGPT Mac app above.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -1764,7 +1800,9 @@ struct ConnectAgentSheet: View {
     private func webSetupView(agent: WebAgent, connectorID: UUID?, name: String, address: String, token: String) -> some View {
         let prompt = agent.setupPrompt(address: address, token: token)
         let appLink = agent.appLink(prompt: prompt)
-        let opensApp = appLink != nil && (previewMode || agent.appInstalled)
+        let opensAppLink = appLink != nil && (previewMode || agent.appInstalled)
+        let launchesApp = agent == .muse && (previewMode || agent.appInstalled)
+        let opensApp = opensAppLink || launchesApp
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
@@ -1820,13 +1858,25 @@ struct ConnectAgentSheet: View {
                 }
             } else {
                 HStack(spacing: 10) {
-                    if opensApp, let appLink {
+                    if opensAppLink, let appLink {
                         Button {
                             copy("Prompt", prompt)
                             NSWorkspace.shared.open(appLink)
                         } label: {
                             Label("Set Up in \(agent.title)", systemImage: "arrow.up.forward.app")
                                 .frame(minWidth: 170)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                    } else if launchesApp {
+                        Button {
+                            copy("Prompt", prompt)
+                            if let url = agent.appURL {
+                                NSWorkspace.shared.openApplication(at: url, configuration: .init())
+                            }
+                        } label: {
+                            Label("Open \(agent.title) & Copy Request", systemImage: "arrow.up.forward.app")
+                                .frame(minWidth: 210)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
@@ -1849,14 +1899,14 @@ struct ConnectAgentSheet: View {
                             }
                         }
                         copyRow("Server URL", address)
-                        if agent == .grokBot || agent == .openAI || agent == .other {
+                        if agent == .grokBot || agent == .muse || agent == .openAI || agent == .other {
                             copyRow("HTTP Header", "Authorization: Bearer \(token)")
                         }
                         copyRow("Key", token)
                         if let example = agent.example(address: address, token: token) {
                             copyRow("Example", example, multiline: true)
                         }
-                        if opensApp, let settings = agent.settingsLink {
+                        if opensAppLink, let settings = agent.settingsLink {
                             Button("Open \(agent.title) Settings") {
                                 hasActedOnToken = true
                                 NSWorkspace.shared.open(settings)
@@ -1898,14 +1948,19 @@ struct ConnectAgentSheet: View {
     }
 
     private func webSetupLead(agent: WebAgent, opensApp: Bool) -> String {
-        if opensApp {
-            return "\(agent.title) opens with the setup request typed in. Send it, then click Add it when asked."
-        }
         switch agent {
+        case .claudeDuet:
+            return "Add Minutes as a custom connector in Claude — it syncs across Claude Duet, claude.ai, and mobile."
         case .grokBot:
-            return "Copy the request, paste it into a chat with Grok Bot and send it, then click Add it."
+            return opensApp
+                ? "Grok Bot opens with the setup request typed in. Send it, then click Add it when asked."
+                : "Copy the request, paste it into a chat with Grok Bot and send it, then click Add it."
         case .grokWeb:
             return "Add Minutes as a custom connector at grok.com."
+        case .muse:
+            return opensApp
+                ? "Opens Muse with the setup request copied — paste it into chat and send so Muse adds Minutes."
+                : "Copy the request and paste it into a chat with Muse so it creates a custom connector for Minutes."
         case .perplexity:
             return "Add Minutes as a custom remote MCP connector in Perplexity."
         case .n8n:
@@ -1916,10 +1971,11 @@ struct ConnectAgentSheet: View {
     }
 
     private func copyPromptButton(agent: WebAgent, prompt: String) -> some View {
-        Button {
+        let isChatRequest = agent == .grokBot || agent == .muse
+        return Button {
             copy("Prompt", prompt)
         } label: {
-            Label(copied == "Prompt" ? "Copied" : (agent == .grokBot ? "Copy Request" : "Copy Setup Prompt"),
+            Label(copied == "Prompt" ? "Copied" : (isChatRequest ? "Copy Request" : "Copy Setup Prompt"),
                   systemImage: copied == "Prompt" ? "checkmark" : "doc.on.doc")
                 .frame(minWidth: 150)
         }
