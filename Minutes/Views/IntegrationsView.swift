@@ -1857,6 +1857,29 @@ struct ConnectAgentSheet: View {
                     .padding(.top, 8)
                 }
             } else {
+                if agent == .muse {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("1.").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                            Text(launchesApp
+                                 ? "Click **Copy & Open Muse** — Minutes copies the setup request and switches to Muse."
+                                 : "Click **Copy Request** below to copy the setup request.")
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("2.").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                            Text("Click into a Muse chat, press **⌘V**, and send it. Approve the connector if Muse asks.")
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                }
+
                 HStack(spacing: 10) {
                     if opensAppLink, let appLink {
                         Button {
@@ -1874,9 +1897,10 @@ struct ConnectAgentSheet: View {
                             if let url = agent.appURL {
                                 NSWorkspace.shared.openApplication(at: url, configuration: .init())
                             }
+                            AgentPasteCoach.shared.show(appName: agent.title, bundleIDs: agent.bundleIDs)
                         } label: {
-                            Label("Open \(agent.title) & Copy Request", systemImage: "arrow.up.forward.app")
-                                .frame(minWidth: 210)
+                            Label("Copy & Open \(agent.title)", systemImage: "arrow.up.forward.app")
+                                .frame(minWidth: 185)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
@@ -1958,9 +1982,7 @@ struct ConnectAgentSheet: View {
         case .grokWeb:
             return "Add Minutes as a custom connector at grok.com."
         case .muse:
-            return opensApp
-                ? "Opens Muse with the setup request copied — paste it into chat and send so Muse adds Minutes."
-                : "Copy the request and paste it into a chat with Muse so it creates a custom connector for Minutes."
+            return "Muse doesn't support automatic setup links yet — paste the request into a Muse chat."
         case .perplexity:
             return "Add Minutes as a custom remote MCP connector in Perplexity."
         case .n8n:
@@ -2068,5 +2090,271 @@ struct ConnectAgentSheet: View {
 
 private extension WebAgent {
     var symbolForSheet: String { icon }
+}
+
+// MARK: - Floating Paste Coach Overlay
+
+/// Non-activating, click-through floating pill shown for a few seconds above
+/// a target app's chat composer (e.g. Muse) after Minutes copies a setup
+/// request and switches to that app. Never steals focus or blocks clicks.
+@MainActor
+final class AgentPasteCoach {
+    @MainActor @Observable
+    final class Model {
+        var appName = "Muse"
+        var pasted = false
+    }
+
+    static let shared = AgentPasteCoach()
+    static let size = NSSize(width: 440, height: 108)
+
+    private let model = Model()
+    private var panel: NSPanel?
+    private var showTask: Task<Void, Never>?
+    private var hideTask: Task<Void, Never>?
+    private var activeObserver: NSObjectProtocol?
+    private var keyMonitor: Any?
+
+    func show(appName: String, bundleIDs: [String]) {
+        showTask?.cancel()
+        hideTask?.cancel()
+        cleanupMonitors()
+
+        model.appName = appName
+        model.pasted = false
+
+        let panel = self.panel ?? makePanel()
+        self.panel = panel
+        panel.alphaValue = 0
+
+        // Dismiss immediately if the user switches back to Minutes.
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.dismiss(animated: true) }
+        }
+
+        // If Accessibility is enabled, celebrate the moment the user presses ⌘V.
+        keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let flags = event.modifierFlags.intersection([.command, .option, .control])
+            if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "v" {
+                Task { @MainActor in self?.markPasted() }
+            }
+        }
+
+        showTask = Task { [weak self] in
+            // Let the target app come to the front first.
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, let self, let panel = self.panel else { return }
+            self.place(panel, bundleIDs: bundleIDs, animated: false)
+            panel.orderFrontRegardless()
+            self.fadeIn(panel)
+
+            // Re-align once the target app finishes opening its window.
+            for delayMs in [400, 900] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let panel = self.panel, panel.isVisible else { return }
+                self.place(panel, bundleIDs: bundleIDs, animated: true)
+            }
+        }
+
+        hideTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(9))
+            guard !Task.isCancelled else { return }
+            self?.dismiss(animated: true)
+        }
+    }
+
+    private func fadeIn(_ panel: NSPanel) {
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.22
+            panel.animator().alphaValue = 1
+        }
+    }
+
+    private func markPasted() {
+        guard !model.pasted else { return }
+        model.pasted = true
+        hideTask?.cancel()
+        hideTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled else { return }
+            self?.dismiss(animated: true)
+        }
+    }
+
+    func dismiss(animated: Bool) {
+        showTask?.cancel()
+        hideTask?.cancel()
+        cleanupMonitors()
+        guard let panel else { return }
+        if animated && panel.isVisible {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.3
+                panel.animator().alphaValue = 0
+            }, completionHandler: { [weak panel] in
+                Task { @MainActor in panel?.orderOut(nil) }
+            })
+        } else {
+            panel.orderOut(nil)
+        }
+    }
+
+    private func cleanupMonitors() {
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+            self.activeObserver = nil
+        }
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+    }
+
+    private func makePanel() -> NSPanel {
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: Self.size),
+                            styleMask: [.nonactivatingPanel, .borderless],
+                            backing: .buffered, defer: true)
+        panel.isFloatingPanel = true
+        panel.level = .statusBar
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        let host = NSHostingView(rootView: AgentPasteCoachCard(model: model))
+        host.frame = NSRect(origin: .zero, size: Self.size)
+        panel.contentView = host
+        return panel
+    }
+
+    /// Places the pill centered just above the target app's bottom chat composer,
+    /// falling back to bottom-center of the pointer's screen.
+    private func place(_ panel: NSPanel, bundleIDs: [String], animated: Bool) {
+        let origin: NSPoint
+        if let win = Self.targetWindowRect(bundleIDs: bundleIDs) {
+            let screen = NSScreen.screens.first { $0.frame.intersects(win) } ?? NSScreen.main
+            let bounds = (screen?.visibleFrame ?? win).insetBy(dx: 12, dy: 12)
+            let desiredX = win.midX - Self.size.width / 2
+            let desiredY = win.minY + 132
+            let x = min(max(desiredX, bounds.minX), max(bounds.minX, bounds.maxX - Self.size.width))
+            let y = min(max(desiredY, bounds.minY), max(bounds.minY, bounds.maxY - Self.size.height))
+            origin = NSPoint(x: x, y: y)
+        } else {
+            let mouse = NSEvent.mouseLocation
+            let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+            guard let frame = screen?.visibleFrame else { return }
+            origin = NSPoint(x: frame.midX - Self.size.width / 2, y: frame.minY + 120)
+        }
+        let targetFrame = NSRect(origin: origin, size: Self.size)
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.2
+                panel.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            panel.setFrame(targetFrame, display: false)
+        }
+    }
+
+    /// Finds the frontmost normal window belonging to any of `bundleIDs` and
+    /// converts its Quartz bounds into AppKit screen coordinates.
+    private static func targetWindowRect(bundleIDs: [String]) -> NSRect? {
+        let pids = Set(bundleIDs.flatMap {
+            NSRunningApplication.runningApplications(withBundleIdentifier: $0).map(\.processIdentifier)
+        })
+        guard !pids.isEmpty else { return nil }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+              let primaryHeight = NSScreen.screens.first?.frame.height else { return nil }
+        for info in list {
+            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pids.contains(pid),
+                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let qRect = CGRect(dictionaryRepresentation: boundsDict),
+                  qRect.width >= 300, qRect.height >= 200 else { continue }
+            return NSRect(x: qRect.origin.x,
+                          y: primaryHeight - qRect.origin.y - qRect.size.height,
+                          width: qRect.size.width,
+                          height: qRect.size.height)
+        }
+        return nil
+    }
+}
+
+struct AgentPasteCoachCard: View {
+    let model: AgentPasteCoach.Model
+
+    private static let miniBars: [CGFloat] = [0.42, 0.72, 1.0, 0.62, 0.84]
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Brand.gradient)
+                    HStack(alignment: .center, spacing: 2) {
+                        ForEach(Self.miniBars.indices, id: \.self) { i in
+                            Capsule()
+                                .fill(.white)
+                                .frame(width: 2.3, height: 15 * Self.miniBars[i])
+                        }
+                    }
+                }
+                .frame(width: 30, height: 30)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.pasted
+                         ? "Pasted — send it in \(model.appName)"
+                         : "Paste in \(model.appName) chat to connect")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1)
+                    Text(model.pasted
+                         ? "Approve the connection when \(model.appName) asks"
+                         : "Setup request copied from Minutes")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                if model.pasted {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(.green)
+                } else {
+                    Text("⌘V")
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.primary.opacity(0.16), lineWidth: 1))
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: 404)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 1))
+            .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
+
+            if !model.pasted {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
+            }
+        }
+        .environment(\.appearsActive, true)
+        .animation(.easeOut(duration: 0.18), value: model.pasted)
+        .frame(width: AgentPasteCoach.size.width, height: AgentPasteCoach.size.height)
+    }
 }
 

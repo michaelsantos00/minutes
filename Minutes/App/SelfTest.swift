@@ -954,9 +954,14 @@ enum SelfTest {
             try await draw(ConnectAgentSheet(previewCustomRemote: true),
                            size: CGSize(width: 540, height: 270), dark: dark, "add-agent-custom\(suffix).png")
             for agent in [WebAgent.grokBot, .muse, .claudeDuet, .grokWeb, .xai] {
+                let h: CGFloat = agent.prefersDirectFields ? 480 : (agent == .muse ? 420 : 340)
                 try await draw(ConnectAgentSheet(preview: (agent, address, "mnt_" + String(repeating: "x", count: 43))),
-                               size: CGSize(width: 540, height: agent.prefersDirectFields ? 480 : 340), dark: dark, "add-agent-\(agent.rawValue)\(suffix).png")
+                               size: CGSize(width: 540, height: h), dark: dark, "add-agent-\(agent.rawValue)\(suffix).png")
             }
+            let coachModel = AgentPasteCoach.Model()
+            coachModel.appName = "Muse"
+            try await draw(AgentPasteCoachCard(model: coachModel),
+                           size: AgentPasteCoach.size, dark: dark, "paste-coach\(suffix).png")
             try await draw(AgentActivitySheet(entries: Array(sampleLedger.log.reversed()), onClear: {}),
                            size: CGSize(width: 540, height: 420), dark: dark, "agents-activity\(suffix).png")
             try await draw(SendMeetingSheet(meetingID: UUID(), integrationID: claude.id, previewMeeting: MeetingPayload.sample),
