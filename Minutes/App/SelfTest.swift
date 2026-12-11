@@ -242,6 +242,23 @@ enum SelfTest {
             meeting = try decoder.decode(Meeting.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
             out("meeting: \(meeting.displayTitle) · \(meeting.transcript.count) lines")
         }
+        // Web agents: one setup prompt each, holding the address and key; Grok
+        // Bot's fits its prompt link (1,000 characters, a 2,048-character URL)
+        // and decodes back to itself.
+        let relayAddress = "https://minutes-relay.mike-fad.workers.dev/u/abcdefghijklmnopqrstuvwxyz/mcp"
+        let relayKey = "mnt_" + String(repeating: "x", count: 43)
+        for agent in WebAgent.allCases {
+            let prompt = agent.setupPrompt(address: relayAddress, token: relayKey)
+            try check(prompt.contains(relayAddress) && prompt.contains(relayKey), "\(agent.title): the setup prompt has the address and key")
+        }
+        let grokPrompt = WebAgent.grokBot.setupPrompt(address: relayAddress, token: relayKey + " & ?=#+%")
+        let grokLink = WebAgent.grokBot.appLink(prompt: grokPrompt)
+        try check(grokPrompt.count <= 1000, "Grok Bot: the request fits its link (\(grokPrompt.count) characters)")
+        try check(grokLink.map { $0.absoluteString.count <= 2048 && $0.scheme == "grokbot" && $0.path == "/v1/prompt" } == true,
+                  "Grok Bot: grokbot://app/v1/prompt link (\(grokLink?.absoluteString.count ?? 0) characters)")
+        let grokText = grokLink.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "text" }?.value }
+        try check(grokText == grokPrompt && grokLink?.query?.contains("&") == false, "Grok Bot: the request survives the link, & ? = # + % included")
+        try check(WebAgent.xai.appLink(prompt: "x") == nil, "only Grok Bot opens an app")
         let all = Integration.Content(notes: true, actionItems: true, transcript: true, myNotes: true)
 
         // Action items, from the notes' headings.
@@ -872,7 +889,7 @@ enum SelfTest {
             let address = "https://minutes-relay.mike-fad.workers.dev/u/abcdefghijklmnopqrstuvwxyz/mcp"
             for agent in [WebAgent.grokBot, .xai] {
                 try await draw(AddRelayConnectorSheet(preview: (agent, address, "mnt_" + String(repeating: "x", count: 43))),
-                               size: CGSize(width: 560, height: agent == .xai ? 520 : 470), dark: dark, "add-agent-\(agent.rawValue)\(suffix).png")
+                               size: CGSize(width: 560, height: agent == .xai ? 400 : 360), dark: dark, "add-agent-\(agent.rawValue)\(suffix).png")
             }
             try await draw(SendMeetingSheet(meetingID: UUID(), integrationID: claude.id, previewMeeting: MeetingPayload.sample),
                            size: CGSize(width: 520, height: 420), dark: dark, "send-sheet\(suffix).png")

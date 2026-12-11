@@ -787,6 +787,60 @@ enum WebAgent: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Everything the agent (or the AI helping with the code) needs, as one
+    /// message: paste it in and it sets Minutes up. Grok Bot adds the server
+    /// from chat and asks to confirm. Kept under 1,000 characters for Grok
+    /// Bot's prompt link.
+    func setupPrompt(address: String, token: String) -> String {
+        let tools = "Its tools are read-only: list_meetings, get_meeting, search, list_action_items, get_new_meetings, list_people and recording_status."
+        switch self {
+        case .grokBot:
+            return "Add a custom MCP server called Minutes at \(address) with the HTTP header Authorization: Bearer \(token). It's my meeting notes app, read-only. Once it's added, list my meetings from the last 7 days to check that it works."
+        case .xai:
+            return """
+            Help me connect Minutes, my meeting notes app, to my xAI API code as a remote MCP tool. Minutes is an MCP server at \(address) (Streamable HTTP). Its key is \(token); keep it in an environment variable such as MINUTES_MCP_KEY, not in the code. In each Responses API request (https://api.x.ai/v1/responses), add this to "tools": {"type": "mcp", "server_url": "\(address)", "server_label": "minutes", "authorization": <the key>}. \(tools)
+            """
+        case .openAI:
+            return """
+            Help me connect Minutes, my meeting notes app, to my OpenAI API code as a remote MCP tool. Minutes is an MCP server at \(address) (Streamable HTTP). Its key is \(token); keep it in an environment variable such as MINUTES_MCP_KEY, not in the code. In each Responses API request, add this to "tools": {"type": "mcp", "server_label": "minutes", "server_url": "\(address)", "headers": {"Authorization": "Bearer <the key>"}, "require_approval": "never"}. \(tools)
+            """
+        case .claudeAPI:
+            return """
+            Help me connect Minutes, my meeting notes app, to my Claude API code with the MCP connector. Minutes is an MCP server at \(address) (Streamable HTTP). Its key is \(token); keep it in an environment variable such as MINUTES_MCP_KEY, not in the code. In each Messages API request, add to "mcp_servers": {"type": "url", "url": "\(address)", "name": "minutes", "authorization_token": <the key>}, plus an mcp_toolset tool for "minutes"; check Anthropic's MCP connector docs for the current beta header. \(tools)
+            """
+        case .n8n:
+            return """
+            Help me connect Minutes, my meeting notes app, to an n8n AI Agent. In the agent's tools, add an MCP Client Tool with Endpoint \(address), Server Transport "HTTP Streamable" and Authentication "Bearer Auth" with the token \(token) (save it as an n8n credential). \(tools)
+            """
+        case .other:
+            return """
+            Connect to Minutes, my meeting notes app, as a remote MCP server: URL \(address) (Streamable HTTP), with the header Authorization: Bearer \(token). \(tools)
+            """
+        }
+    }
+
+    /// Opens the agent's app with the setup message typed in, where it has a
+    /// link for that (Grok Bot: `grokbot://app/v1/prompt?text=…`, prefilled
+    /// for the primary Bot, not sent).
+    func appLink(prompt: String) -> URL? {
+        guard self == .grokBot else { return nil }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        guard let text = prompt.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        return URL(string: "grokbot://app/v1/prompt?text=\(text)")
+    }
+
+    /// Where the agent's app adds connectors by hand.
+    var settingsLink: URL? {
+        self == .grokBot ? URL(string: "grokbot://app/v1/settings?id=connected-apps") : nil
+    }
+
+    /// Whether the app that opens `appLink` is installed.
+    var appInstalled: Bool {
+        guard self == .grokBot, let probe = URL(string: "grokbot://app") else { return false }
+        return NSWorkspace.shared.urlForApplication(toOpen: probe) != nil
+    }
+
     /// A ready-to-paste example, where one helps.
     func example(address: String, token: String) -> String? {
         switch self {
@@ -873,29 +927,64 @@ struct AddRelayConnectorSheet: View {
     }
 
     private func added(_ address: String, _ token: String) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let prompt = agent.setupPrompt(address: address, token: token)
+        let link = agent.appLink(prompt: prompt)
+        let opensApp = link != nil && (previewAddress != nil || agent.appInstalled)
+        return VStack(alignment: .leading, spacing: 14) {
             Text("Add Minutes to \(agent.title)").font(.headline)
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(agent.steps.enumerated()), id: \.offset) { index, step in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("\(index + 1).").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                        Text(step).font(.callout).fixedSize(horizontal: false, vertical: true)
+            Text(opensApp
+                 ? "\(agent.title) opens with the request typed in. Send it, then click Add it when \(agent.title) asks."
+                 : agent == .grokBot
+                    ? "Copy the request, paste it into a chat with Grok Bot and send it. Then click Add it when it asks."
+                    : "Copy the setup prompt and paste it into the AI that helps with your code (Claude Code, Cursor, ChatGPT…), or set it up by hand below.")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                if opensApp, let link {
+                    Button {
+                        copy("Prompt", prompt)
+                        NSWorkspace.shared.open(link)
+                    } label: {
+                        Label("Set Up in \(agent.title)", systemImage: "arrow.up.forward.app")
+                            .frame(minWidth: 170)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+                if opensApp {
+                    copyPromptButton(prompt).buttonStyle(.bordered)
+                } else {
+                    copyPromptButton(prompt).buttonStyle(.borderedProminent)
+                }
+            }
+            DisclosureGroup("Set it up by hand") {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(agent.steps.enumerated()), id: \.offset) { index, step in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text("\(index + 1).").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                                Text(step).font(.callout).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    copyRow("Address", address)
+                    if agent == .grokBot || agent == .openAI || agent == .other {
+                        copyRow("Header", "Authorization: Bearer \(token)")
+                    }
+                    copyRow("Key", token)
+                    if let example = agent.example(address: address, token: token) {
+                        copyRow("Example", example, multiline: true)
+                    }
+                    if opensApp, let settings = agent.settingsLink {
+                        Button("Open \(agent.title) Settings") { NSWorkspace.shared.open(settings) }
                     }
                 }
+                .padding(.top, 8)
             }
-            VStack(spacing: 8) {
-                copyRow("Address", address)
-                if agent == .grokBot || agent == .openAI || agent == .other {
-                    copyRow("Header", "Authorization: Bearer \(token)")
-                }
-                copyRow("Key", token)
-                if let example = agent.example(address: address, token: token) {
-                    copyRow("Example", example, multiline: true)
-                }
-            }
-            Label("Copy the key now: Minutes doesn't keep it. Lost it? Remove “\(name)” in Settings and add it again.",
+            Label("The \(agent == .grokBot ? "request" : "prompt") holds your key, so share it only with \(agent == .grokBot ? "Grok Bot" : "the AI setting this up"). Minutes doesn't keep the key: if it's lost, remove “\(name)” in Settings and add it again.",
                   systemImage: "key.fill")
                 .font(.caption).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Text("Works while Minutes is open and your Mac is awake.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -903,6 +992,23 @@ struct AddRelayConnectorSheet: View {
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
+    }
+
+    private func copyPromptButton(_ prompt: String) -> some View {
+        Button {
+            copy("Prompt", prompt)
+        } label: {
+            Label(copied == "Prompt" ? "Copied" : (agent == .grokBot ? "Copy Request" : "Copy Setup Prompt"),
+                  systemImage: copied == "Prompt" ? "checkmark" : "doc.on.doc")
+                .frame(minWidth: 150)
+        }
+        .controlSize(.large)
+    }
+
+    private func copy(_ label: String, _ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        copied = label
     }
 
     private func add() {
