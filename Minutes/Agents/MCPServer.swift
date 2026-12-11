@@ -184,7 +184,7 @@ final class MCPServer {
     /// problem, with `isError`, so the model can see it and adjust).
     private func call(_ tool: String, _ args: [String: Any], client: (name: String, version: String)) -> [String: Any] {
         guard AgentSettings.accessOn else {
-            return toolError("Minutes isn't sharing meetings with AI agents. The user can turn it on in Minutes › Settings › Integrations › AI Agents.")
+            return toolError("Minutes isn't sharing meetings with AI agents. The user can turn it on in Minutes › Settings › AI Agents.")
         }
         refreshPaths()
         let blocked = AgentLedger.update(paths) { ledger -> Bool in
@@ -199,7 +199,7 @@ final class MCPServer {
             return toolError("Minutes can't read its list of agents (\(paths.ledger.path)), so it isn't sharing meetings until that's sorted out. The user can remove that file to start the list afresh.")
         }
         guard !blocked else {
-            return toolError("The user has blocked “\(client.name)” from reading meetings in Minutes › Settings › Integrations › AI Agents.")
+            return toolError("The user has blocked “\(client.name)” from reading meetings in Minutes › Settings › AI Agents.")
         }
         do {
             var touched: [String] = []

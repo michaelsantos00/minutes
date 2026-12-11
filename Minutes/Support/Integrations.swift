@@ -386,7 +386,7 @@ enum MeetingPayload {
         m.enhancedNotes = """
             ## Summary
 
-            A test meeting, sent from Settings › Integrations.
+            A test meeting, sent from Settings › Send to.
 
             ## Action Items
 

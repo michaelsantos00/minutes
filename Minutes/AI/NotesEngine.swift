@@ -127,11 +127,7 @@ final class NotesEngine {
     /// After a recording, tells the people on the call apart by voice and
     /// relabels this recording's "Them" lines.
     func separateSpeakers(after recording: FinishedRecording, store: MeetingStore, people: PeopleStore) async {
-        defer {
-            if recording.remoteAudioIsTemporary, let url = recording.remoteAudio {
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
+        defer { recording.removeTemporaryAudio() }
         let id = recording.meetingID
         guard let url = recording.remoteAudio, recording.lines.contains(where: { $0.speaker == .them }),
               let analysis = await analyzeSpeakers(url, for: id),

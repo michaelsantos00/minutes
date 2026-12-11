@@ -13,6 +13,33 @@ struct FinishedRecording {
     let remoteAudio: URL?
     /// The audio was only kept to tell speakers apart; delete it afterwards.
     let remoteAudioIsTemporary: Bool
+    var automaticallyStarted = false
+
+    func removeTemporaryAudio() {
+        if remoteAudioIsTemporary, let remoteAudio {
+            try? FileManager.default.removeItem(at: remoteAudio)
+        }
+    }
+}
+
+struct AutomaticRecordingFilter {
+    enum Reason: String {
+        case tooShort = "below the minimum duration"
+        case noTranscript = "no transcribed speech"
+    }
+
+    var minimumSeconds: Int
+    var discardWithoutSpeech: Bool
+
+    func discardReason(for meeting: Meeting, automaticallyStarted: Bool) -> Reason? {
+        guard automaticallyStarted, meeting.notes.trimmed.isEmpty,
+              (meeting.enhancedNotes ?? "").trimmed.isEmpty, meeting.chat.isEmpty else { return nil }
+        if minimumSeconds > 0 && meeting.duration < TimeInterval(minimumSeconds) { return .tooShort }
+        if discardWithoutSpeech && !meeting.transcript.contains(where: { line in
+            line.text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
+        }) { return .noTranscript }
+        return nil
+    }
 }
 
 /// Runs one recording: mic → "Me", system audio → "Them", both transcribed live.
@@ -58,15 +85,17 @@ final class RecordingSession {
     @ObservationIgnored private var system: SystemAudioCapture?
     @ObservationIgnored private var transcribers: [LiveStreamTranscriber] = []
     @ObservationIgnored private var timeOffset: TimeInterval = 0
+    @ObservationIgnored private var automaticallyStarted = false
     @ObservationIgnored private weak var store: MeetingStore?
 
     var isRecording: Bool { phase == .recording }
     var isBusy: Bool { phase != .idle }
     func isActive(_ id: UUID) -> Bool { isBusy && meetingID == id }
 
-    func start(meetingID id: UUID, store: MeetingStore) async {
+    func start(meetingID id: UUID, store: MeetingStore, automaticallyStarted: Bool = false) async {
         guard phase == .idle else { return }
         self.store = store
+        self.automaticallyStarted = automaticallyStarted
         meetingID = id
         micWarning = nil
         systemWarning = nil
@@ -206,7 +235,8 @@ final class RecordingSession {
         }
         let finished = FinishedRecording(meetingID: id, offset: timeOffset,
                                          lines: echo.shown, remoteAudio: remoteAudio?.url,
-                                         remoteAudioIsTemporary: remoteAudio?.temporary ?? false)
+                                         remoteAudioIsTemporary: remoteAudio?.temporary ?? false,
+                                         automaticallyStarted: automaticallyStarted)
         echo = EchoTracker(enabled: true)
         unfinished = [:]
         remoteAudio = nil

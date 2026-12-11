@@ -180,14 +180,23 @@ final class MeetingStore {
         meetings.filter { $0.voices.contains { $0.personID == personID } }.count
     }
 
-    func delete(_ id: UUID) {
+    func delete(_ id: UUID) -> Bool {
+        guard !moving else { return false }
+        let folder = rootURL.appendingPathComponent(id.uuidString, isDirectory: true)
+        do {
+            try FileManager.default.trashItem(at: folder, resultingItemURL: nil)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            // The meeting folder is already gone.
+        } catch {
+            log.error("Couldn't move meeting \(id.uuidString, privacy: .public) to Trash: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
         meetings.removeAll { $0.id == id }
         if selectedID == id { selectedID = nil }
-        saveTasks[id]?.cancel()
-        exportTasks[id]?.cancel()
+        saveTasks.removeValue(forKey: id)?.cancel()
+        exportTasks.removeValue(forKey: id)?.cancel()
         exportKeys[id] = nil
-        let folder = rootURL.appendingPathComponent(id.uuidString, isDirectory: true)
-        try? FileManager.default.trashItem(at: folder, resultingItemURL: nil)
+        return true
     }
 
     // MARK: Persistence

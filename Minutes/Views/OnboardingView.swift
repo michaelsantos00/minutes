@@ -1359,7 +1359,7 @@ private struct AgentsPage: View {
             PageTitle("Use your meetings with AI",
                       "Ask Claude, ChatGPT, Grok Bot, Muse, Cursor and other AI apps about your meetings — like “what did we decide about pricing?” Read-only, and private meetings stay hidden.")
             SetupRow(icon: "sparkle.magnifyingglass", title: "Let AI apps read your meetings",
-                     detail: "Off until you turn it on. Change it any time in Settings › Integrations.",
+                     detail: "Off until you turn it on. Change it any time in Settings › AI Agents.",
                      status: on ? .done : .off) {
                 Toggle("Let AI apps read your meetings", isOn: Binding(get: { on }, set: { if !guide.preview { access = $0 } }))
                     .labelsHidden()
@@ -1520,7 +1520,7 @@ private struct DonePage: View {
             .filter { $0 != .other && $0.statusFile != nil && AgentSetup.isConnected($0) }
             .map(\.title)
         let names = local + app.relay.connectors.map(\.name)
-        return names.isEmpty ? "Allowed · connect them in Settings › Integrations" : names.joined(separator: ", ")
+        return names.isEmpty ? "Allowed · connect them in Settings › AI Agents" : names.joined(separator: ", ")
     }
 
     private func callText(_ mode: String) -> String {

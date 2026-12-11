@@ -49,7 +49,7 @@ final class AppModel {
         detector.app = self
         meetingEnd.app = self
         Notifier.shared.setUp()
-        Notifier.shared.onStartRecording = { [weak self] appID in self?.startFromDetection(appID, openWindow: true) }
+        Notifier.shared.onStartRecording = { [weak self] appID in self?.startFromDetection(appID, automatically: false) }
         Notifier.shared.onOpen = { [weak self] in self?.showWindow() }
         dictation.app = self
         if !CommandLine.arguments.contains(where: { $0.hasPrefix("--selftest") }) {
@@ -106,7 +106,7 @@ final class AppModel {
 
     /// `callApp` is the watched app whose call this is, when call detection
     /// started it.
-    func startNewMeeting(from event: CalendarService.Event? = nil, callApp: String? = nil) {
+    func startNewMeeting(from event: CalendarService.Event? = nil, callApp: String? = nil, automatically: Bool = false) {
         if recorder.isBusy {
             store.selectedID = recorder.meetingID
             return
@@ -116,19 +116,15 @@ final class AppModel {
         meetingEnd.recordingWillStart(callApp: callApp)
         starting.insert(meeting.id)
         Task {
-            await recorder.start(meetingID: meeting.id, store: store)
+            await recorder.start(meetingID: meeting.id, store: store, automaticallyStarted: automatically)
             starting.remove(meeting.id)
         }
     }
 
     /// Starts a recording because a watched app began a call.
-    func startFromDetection(_ appID: String, openWindow: Bool) {
-        if openWindow { showWindow() }
-        guard !recorder.isBusy else {
-            store.selectedID = recorder.meetingID
-            return
-        }
-        startNewMeeting(callApp: appID.isEmpty ? nil : appID)
+    func startFromDetection(_ appID: String, automatically: Bool) {
+        if !automatically { showWindow() }
+        startNewMeeting(callApp: appID.isEmpty ? nil : appID, automatically: automatically)
     }
 
     func startRecording(_ id: UUID) {
@@ -149,6 +145,19 @@ final class AppModel {
     /// Tells speakers apart, then writes the notes, so they can use the names.
     private func recordingFinished(_ recording: FinishedRecording) {
         let id = recording.meetingID
+        let settings = AppSettings.current
+        if let meeting = store[id],
+           let reason = settings.automaticRecordingFilter.discardReason(for: meeting, automaticallyStarted: recording.automaticallyStarted) {
+            recording.removeTemporaryAudio()
+            meetingEnd.dismissStoppedCard(for: id)
+            let duration = Fmt.clock(meeting.duration)
+            if store.delete(id) {
+                detector.record("Moved an automatic recording to Trash (\(duration), \(reason.rawValue))")
+            } else {
+                detector.record("Kept an automatic recording (\(duration)) because it couldn't be moved to Trash")
+            }
+            return
+        }
         finishing[id, default: 0] += 1
         Task {
             defer {
@@ -156,7 +165,6 @@ final class AppModel {
                 if finishing[id] == 0 { finishing.removeValue(forKey: id) }
             }
             await notes.separateSpeakers(after: recording, store: store, people: people)
-            let settings = AppSettings.current
             if settings.autoEnhance, settings.llmConfigured,
                let meeting = store[id], !meeting.transcript.isEmpty {
                 await notes.enhance(id, store: store)
@@ -387,7 +395,10 @@ final class AppModel {
             NSSound.beep()
             return
         }
-        store.delete(id)
+        if !store.delete(id) {
+            alertTitle = "Couldn't Move Meeting to Trash"
+            alertMessage = "Check that the meetings folder is available and try again."
+        }
     }
 
     func copyMarkdown(_ id: UUID) {

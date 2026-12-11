@@ -1278,9 +1278,7 @@ enum WebAgent: String, CaseIterable, Identifiable {
                     "Choose Remote HTTPS, name it Minutes, and paste the server URL.",
                     "Under HTTP headers, paste the header and save."]
         case .muse:
-            return ["Open a chat with Muse (on Mac, mobile, or agent.meta.ai).",
-                    "Paste the setup request so Muse creates a custom connector for Minutes.",
-                    "When Muse asks for the credential, confirm or paste the key into its secure store."]
+            return [] // Muse has a dedicated setup view.
         case .perplexity:
             return ["In Perplexity, open Connectors › Add custom › Add MCP connector.",
                     "Name it Minutes and paste the server URL.",
@@ -1303,10 +1301,8 @@ enum WebAgent: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Everything the agent (or the AI helping with the code) needs, as one
-    /// message: paste it in and it sets Minutes up. Grok Bot adds the server
-    /// from chat and asks to confirm. Kept under 1,000 characters for Grok
-    /// Bot's prompt link.
+    /// A request to set up Minutes. Muse collects its key in a separate form.
+    /// Grok Bot's request must fit its 1,000-character prompt link.
     func setupPrompt(address: String, token: String) -> String {
         let tools = "Its tools are read-only: list_meetings, get_meeting, search, list_action_items, get_new_meetings, list_people and recording_status."
         switch self {
@@ -1317,7 +1313,7 @@ enum WebAgent: String, CaseIterable, Identifiable {
         case .grokWeb:
             return "Connect Minutes as a custom Remote HTTPS MCP connector at grok.com/connectors: URL \(address), HTTP header Authorization: Bearer \(token). \(tools)"
         case .muse:
-            return "Create a custom connector for Minutes, my meeting notes app (read-only). It's a remote MCP server (Streamable HTTP) at \(address) using the HTTP header Authorization: Bearer \(token). Once it's connected, list my meetings from the last 7 days to check that it works."
+            return "Create a read-only custom connector called Minutes for my meeting notes. It's a remote MCP server (Streamable HTTP) at \(address). Use Bearer authentication in the Authorization header and let me enter the API key in Muse's Add custom connector dialog. Once connected, list my meetings from the last 7 days to check that it works."
         case .perplexity:
             return "Connect Minutes as a custom remote MCP connector in Perplexity: URL \(address), authentication API Key / Bearer token \(token). \(tools)"
         case .xai:
@@ -1511,6 +1507,7 @@ struct ConnectAgentSheet: View {
     @State private var connectedLocal: Set<AgentSetup.Client> = []
     @State private var catalogFeedback: (text: String, isError: Bool)?
     @State private var copied: String?
+    @State private var museOverlay = MuseSetupOverlay()
     /// Tracks whether the user copied/opened the newly created relay credentials;
     /// if they cancel before acting, the unused connector is cleaned up.
     @State private var hasActedOnToken = false
@@ -1801,8 +1798,6 @@ struct ConnectAgentSheet: View {
         let prompt = agent.setupPrompt(address: address, token: token)
         let appLink = agent.appLink(prompt: prompt)
         let opensAppLink = appLink != nil && (previewMode || agent.appInstalled)
-        let launchesApp = agent == .muse && (previewMode || agent.appInstalled)
-        let opensApp = opensAppLink || launchesApp
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
@@ -1812,14 +1807,16 @@ struct ConnectAgentSheet: View {
                               size: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Add Minutes to \(agent.title)").font(.headline)
-                    Text(webSetupLead(agent: agent, opensApp: opensApp))
+                    Text(webSetupLead(agent: agent, opensApp: opensAppLink))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            if agent.prefersDirectFields {
+            if agent == .muse {
+                museSetupView(prompt: prompt, address: address, token: token)
+            } else if agent.prefersDirectFields {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array(agent.steps.enumerated()), id: \.offset) { index, line in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -1857,29 +1854,6 @@ struct ConnectAgentSheet: View {
                     .padding(.top, 8)
                 }
             } else {
-                if agent == .muse {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text("1.").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                            Text(launchesApp
-                                 ? "Click **Copy & Open Muse** — Minutes copies the setup request and switches to Muse."
-                                 : "Click **Copy Request** below to copy the setup request.")
-                                .font(.callout)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text("2.").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                            Text("Click into a Muse chat, press **⌘V**, and send it. Approve the connector if Muse asks.")
-                                .font(.callout)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(11)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-                }
-
                 HStack(spacing: 10) {
                     if opensAppLink, let appLink {
                         Button {
@@ -1891,21 +1865,6 @@ struct ConnectAgentSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                    } else if launchesApp {
-                        Button {
-                            copy("Prompt", prompt)
-                            if let url = agent.appURL {
-                                NSWorkspace.shared.openApplication(at: url, configuration: .init())
-                            }
-                            AgentPasteCoach.shared.show(appName: agent.title, bundleIDs: agent.bundleIDs)
-                        } label: {
-                            Label("Copy & Open \(agent.title)", systemImage: "arrow.up.forward.app")
-                                .frame(minWidth: 185)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                    }
-                    if opensApp {
                         copyPromptButton(agent: agent, prompt: prompt).buttonStyle(.bordered)
                     } else {
                         copyPromptButton(agent: agent, prompt: prompt).buttonStyle(.borderedProminent)
@@ -1923,7 +1882,7 @@ struct ConnectAgentSheet: View {
                             }
                         }
                         copyRow("Server URL", address)
-                        if agent == .grokBot || agent == .muse || agent == .openAI || agent == .other {
+                        if agent == .grokBot || agent == .openAI || agent == .other {
                             copyRow("HTTP Header", "Authorization: Bearer \(token)")
                         }
                         copyRow("Key", token)
@@ -1941,7 +1900,9 @@ struct ConnectAgentSheet: View {
                 }
             }
 
-            Label("This key is shown once. Keep it private — if it's lost, disconnect “\(name)” and connect it again.",
+            Label(agent == .muse
+                  ? "Copy the key before closing. To replace it, disconnect “\(name)” and connect again."
+                  : "This key is shown once. Keep it private — if it's lost, disconnect “\(name)” and connect it again.",
                   systemImage: "key.fill")
                 .font(.caption)
                 .foregroundStyle(.orange)
@@ -1965,10 +1926,65 @@ struct ConnectAgentSheet: View {
                     }
                     .keyboardShortcut(.cancelAction)
                 }
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
+                if agent != .muse || hasActedOnToken || previewMode {
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.defaultAction)
+                }
             }
         }
+    }
+
+    private func museSetupView(prompt: String, address: String, token: String) -> some View {
+        let muse = WebAgent.muse
+        let appURL = previewMode ? nil : muse.appURL
+        return VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("1. Create the connector").font(.callout.weight(.semibold))
+                Text("Paste the setup request into a Muse chat and send it. Click **Connect** on the Minutes card.")
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    if previewMode || appURL != nil {
+                        Button {
+                            guard copy("Prompt", prompt, usesToken: false), let appURL else { return }
+                            museOverlay.show(opening: appURL, copyRequest: {
+                                copy("Prompt", prompt, usesToken: false)
+                            }, copyKey: {
+                                copy("API Key", token, concealed: true)
+                            })
+                        } label: {
+                            Label("Copy Request & Open Muse", systemImage: "arrow.up.forward.app")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        copyPromptButton(agent: muse, prompt: prompt).buttonStyle(.bordered)
+                    } else {
+                        copyPromptButton(agent: muse, prompt: prompt).buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("2. Enter the API key").font(.callout.weight(.semibold))
+                Text("When Muse asks for an **API key**, copy it here or from the Minutes overlay. Paste it into that field and click **Add**.")
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    copy("API Key", token, concealed: true)
+                } label: {
+                    Label(copied == "API Key" ? "API Key Copied" : "Copy API Key",
+                          systemImage: copied == "API Key" ? "checkmark" : "key")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+            }
+
+            DisclosureGroup("Server details") {
+                copyRow("Server URL", address, usesToken: false)
+                    .padding(.top, 8)
+            }
+        }
+        .onDisappear { museOverlay.dismiss() }
     }
 
     private func webSetupLead(agent: WebAgent, opensApp: Bool) -> String {
@@ -1982,7 +1998,7 @@ struct ConnectAgentSheet: View {
         case .grokWeb:
             return "Add Minutes as a custom connector at grok.com."
         case .muse:
-            return "Muse doesn't support automatic setup links yet — paste the request into a Muse chat."
+            return "Give Muse read-only access to your meeting notes."
         case .perplexity:
             return "Add Minutes as a custom remote MCP connector in Perplexity."
         case .n8n:
@@ -1995,7 +2011,7 @@ struct ConnectAgentSheet: View {
     private func copyPromptButton(agent: WebAgent, prompt: String) -> some View {
         let isChatRequest = agent == .grokBot || agent == .muse
         return Button {
-            copy("Prompt", prompt)
+            copy("Prompt", prompt, usesToken: agent != .muse)
         } label: {
             Label(copied == "Prompt" ? "Copied" : (isChatRequest ? "Copy Request" : "Copy Setup Prompt"),
                   systemImage: copied == "Prompt" ? "checkmark" : "doc.on.doc")
@@ -2004,7 +2020,7 @@ struct ConnectAgentSheet: View {
         .controlSize(.large)
     }
 
-    private func copyRow(_ label: String, _ value: String, multiline: Bool = false) -> some View {
+    private func copyRow(_ label: String, _ value: String, multiline: Bool = false, usesToken: Bool = true) -> some View {
         HStack(alignment: multiline ? .top : .center) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label).font(.caption).foregroundStyle(.secondary)
@@ -2017,7 +2033,7 @@ struct ConnectAgentSheet: View {
             }
             Spacer()
             Button(copied == label ? "Copied" : "Copy") {
-                copy(label, value)
+                copy(label, value, usesToken: usesToken)
             }
         }
         .padding(10)
@@ -2076,11 +2092,19 @@ struct ConnectAgentSheet: View {
         }
     }
 
-    private func copy(_ label: String, _ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+    @discardableResult
+    private func copy(_ label: String, _ value: String, usesToken: Bool = true, concealed: Bool = false) -> Bool {
+        let item = NSPasteboardItem()
+        item.setString(value, forType: .string)
+        if concealed {
+            item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        guard pasteboard.writeObjects([item]) else { return false }
         copied = label
-        hasActedOnToken = true
+        if usesToken { hasActedOnToken = true }
+        return true
     }
 
     private func refreshLocal() {
@@ -2092,269 +2116,137 @@ private extension WebAgent {
     var symbolForSheet: String { icon }
 }
 
-// MARK: - Floating Paste Coach Overlay
+// MARK: - Muse setup overlay
 
-/// Non-activating, click-through floating pill shown for a few seconds above
-/// a target app's chat composer (e.g. Muse) after Minutes copies a setup
-/// request and switches to that app. Never steals focus or blocks clicks.
+/// Keeps the two clipboard actions available while Muse is in front, without
+/// activating Minutes. Closing the overlay or setup sheet releases its actions.
 @MainActor
-final class AgentPasteCoach {
-    @MainActor @Observable
-    final class Model {
-        var appName = "Muse"
-        var pasted = false
-    }
+final class MuseSetupOverlay {
+    static let size = NSSize(width: 352, height: 164)
 
-    static let shared = AgentPasteCoach()
-    static let size = NSSize(width: 440, height: 108)
-
-    private let model = Model()
     private var panel: NSPanel?
-    private var showTask: Task<Void, Never>?
-    private var hideTask: Task<Void, Never>?
-    private var activeObserver: NSObjectProtocol?
-    private var keyMonitor: Any?
+    private var muse: NSRunningApplication?
+    private var activationObserver: NSObjectProtocol?
 
-    func show(appName: String, bundleIDs: [String]) {
-        showTask?.cancel()
-        hideTask?.cancel()
-        cleanupMonitors()
-
-        model.appName = appName
-        model.pasted = false
-
-        let panel = self.panel ?? makePanel()
-        self.panel = panel
-        panel.alphaValue = 0
-
-        // Dismiss immediately if the user switches back to Minutes.
-        activeObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.dismiss(animated: true) }
-        }
-
-        // If Accessibility is enabled, celebrate the moment the user presses ⌘V.
-        keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let flags = event.modifierFlags.intersection([.command, .option, .control])
-            if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "v" {
-                Task { @MainActor in self?.markPasted() }
-            }
-        }
-
-        showTask = Task { [weak self] in
-            // Let the target app come to the front first.
-            try? await Task.sleep(for: .milliseconds(220))
-            guard !Task.isCancelled, let self, let panel = self.panel else { return }
-            self.place(panel, bundleIDs: bundleIDs, animated: false)
-            panel.orderFrontRegardless()
-            self.fadeIn(panel)
-
-            // Re-align once the target app finishes opening its window.
-            for delayMs in [400, 900] {
-                try? await Task.sleep(for: .milliseconds(delayMs))
-                guard !Task.isCancelled, let panel = self.panel, panel.isVisible else { return }
-                self.place(panel, bundleIDs: bundleIDs, animated: true)
-            }
-        }
-
-        hideTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(9))
-            guard !Task.isCancelled else { return }
-            self?.dismiss(animated: true)
-        }
-    }
-
-    private func fadeIn(_ panel: NSPanel) {
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.22
-            panel.animator().alphaValue = 1
-        }
-    }
-
-    private func markPasted() {
-        guard !model.pasted else { return }
-        model.pasted = true
-        hideTask?.cancel()
-        hideTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(1400))
-            guard !Task.isCancelled else { return }
-            self?.dismiss(animated: true)
-        }
-    }
-
-    func dismiss(animated: Bool) {
-        showTask?.cancel()
-        hideTask?.cancel()
-        cleanupMonitors()
-        guard let panel else { return }
-        if animated && panel.isVisible {
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.3
-                panel.animator().alphaValue = 0
-            }, completionHandler: { [weak panel] in
-                Task { @MainActor in panel?.orderOut(nil) }
-            })
-        } else {
-            panel.orderOut(nil)
-        }
-    }
-
-    private func cleanupMonitors() {
-        if let activeObserver {
-            NotificationCenter.default.removeObserver(activeObserver)
-            self.activeObserver = nil
-        }
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
-    }
-
-    private func makePanel() -> NSPanel {
-        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: Self.size),
-                            styleMask: [.nonactivatingPanel, .borderless],
-                            backing: .buffered, defer: true)
+    func show(opening appURL: URL, copyRequest: @escaping () -> Bool, copyKey: @escaping () -> Bool) {
+        dismiss()
+        let panel = ClickablePanel(contentRect: NSRect(origin: .zero, size: Self.size),
+                                   styleMask: [.nonactivatingPanel, .borderless],
+                                   backing: .buffered, defer: true)
         panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
         panel.level = .statusBar
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
-        panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        let host = NSHostingView(rootView: AgentPasteCoachCard(model: model))
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let card = MuseSetupOverlayCard(copyRequest: copyRequest, copyKey: copyKey,
+                                        dismiss: { [weak self] in self?.dismiss() })
+        let host = FirstClickHostingView(rootView: card)
         host.frame = NSRect(origin: .zero, size: Self.size)
         panel.contentView = host
-        return panel
-    }
+        self.panel = panel
 
-    /// Places the pill centered just above the target app's bottom chat composer,
-    /// falling back to bottom-center of the pointer's screen.
-    private func place(_ panel: NSPanel, bundleIDs: [String], animated: Bool) {
-        let origin: NSPoint
-        if let win = Self.targetWindowRect(bundleIDs: bundleIDs) {
-            let screen = NSScreen.screens.first { $0.frame.intersects(win) } ?? NSScreen.main
-            let bounds = (screen?.visibleFrame ?? win).insetBy(dx: 12, dy: 12)
-            let desiredX = win.midX - Self.size.width / 2
-            let desiredY = win.minY + 132
-            let x = min(max(desiredX, bounds.minX), max(bounds.minX, bounds.maxX - Self.size.width))
-            let y = min(max(desiredY, bounds.minY), max(bounds.minY, bounds.maxY - Self.size.height))
-            origin = NSPoint(x: x, y: y)
-        } else {
-            let mouse = NSEvent.mouseLocation
-            let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
-            guard let frame = screen?.visibleFrame else { return }
-            origin = NSPoint(x: frame.midX - Self.size.width / 2, y: frame.minY + 120)
+        let workspace = NSWorkspace.shared
+        activationObserver = workspace.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateVisibility() }
         }
-        let targetFrame = NSRect(origin: origin, size: Self.size)
-        if animated {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.2
-                panel.animator().setFrame(targetFrame, display: true)
+        workspace.openApplication(at: appURL, configuration: .init()) { [weak self, weak panel] application, _ in
+            Task { @MainActor in
+                guard let self, let panel, self.panel === panel else { return }
+                guard let application else { self.dismiss(); return }
+                self.muse = application
+                self.updateVisibility()
             }
-        } else {
-            panel.setFrame(targetFrame, display: false)
         }
     }
 
-    /// Finds the frontmost normal window belonging to any of `bundleIDs` and
-    /// converts its Quartz bounds into AppKit screen coordinates.
-    private static func targetWindowRect(bundleIDs: [String]) -> NSRect? {
-        let pids = Set(bundleIDs.flatMap {
-            NSRunningApplication.runningApplications(withBundleIdentifier: $0).map(\.processIdentifier)
-        })
-        guard !pids.isEmpty else { return nil }
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+    func dismiss() {
+        if let activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
+            self.activationObserver = nil
+        }
+        panel?.orderOut(nil)
+        panel = nil
+        muse = nil
+    }
+
+    private func updateVisibility() {
+        guard let panel, let muse else { return }
+        let pid = muse.processIdentifier
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            panel.orderOut(nil)
+            return
+        }
+        let screen = Self.screen(containingWindowOf: pid)
+            ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+            ?? NSScreen.main
+        guard let frame = screen?.visibleFrame else { return }
+        panel.setFrameOrigin(NSPoint(x: frame.maxX - Self.size.width - 16,
+                                     y: frame.maxY - Self.size.height - 52))
+        panel.orderFrontRegardless()
+    }
+
+    private static func screen(containingWindowOf pid: pid_t) -> NSScreen? {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
               let primaryHeight = NSScreen.screens.first?.frame.height else { return nil }
-        for info in list {
-            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  pids.contains(pid),
-                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  layer == 0,
-                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let qRect = CGRect(dictionaryRepresentation: boundsDict),
-                  qRect.width >= 300, qRect.height >= 200 else { continue }
-            return NSRect(x: qRect.origin.x,
-                          y: primaryHeight - qRect.origin.y - qRect.size.height,
-                          width: qRect.size.width,
-                          height: qRect.size.height)
+        for window in windows {
+            guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds),
+                  rect.width >= 300, rect.height >= 200 else { continue }
+            let center = NSPoint(x: rect.midX, y: primaryHeight - rect.midY)
+            return NSScreen.screens.first { $0.frame.contains(center) }
         }
         return nil
     }
 }
 
-struct AgentPasteCoachCard: View {
-    let model: AgentPasteCoach.Model
+struct MuseSetupOverlayCard: View {
+    let copyRequest: () -> Bool
+    let copyKey: () -> Bool
+    let dismiss: () -> Void
 
-    private static let miniBars: [CGFloat] = [0.42, 0.72, 1.0, 0.62, 0.84]
+    @State private var keyCopied = false
 
     var body: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Brand.gradient)
-                    HStack(alignment: .center, spacing: 2) {
-                        ForEach(Self.miniBars.indices, id: \.self) { i in
-                            Capsule()
-                                .fill(.white)
-                                .frame(width: 2.3, height: 15 * Self.miniBars[i])
-                        }
-                    }
-                }
-                .frame(width: 30, height: 30)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.pasted
-                         ? "Pasted — send it in \(model.appName)"
-                         : "Paste in \(model.appName) chat to connect")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .lineLimit(1)
-                    Text(model.pasted
-                         ? "Approve the connection when \(model.appName) asks"
-                         : "Setup request copied from Minutes")
-                        .font(.caption)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Connect Minutes to Muse", systemImage: "link")
+                    .font(.headline)
+                Spacer()
+                Button(action: dismiss) {
+                    Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
-
-                Spacer(minLength: 6)
-
-                if model.pasted {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 20))
-                        .foregroundStyle(.green)
-                } else {
-                    Text("⌘V")
-                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
-                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.primary.opacity(0.16), lineWidth: 1))
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Muse setup")
+                .help("Dismiss Muse setup")
+            }
+            Text("Paste the request into Muse chat and send it. Click **Connect** on the Minutes card.")
+                .font(.callout)
+            HStack {
+                Button(keyCopied ? "Copy Request" : "Request Copied") {
+                    if copyRequest() { keyCopied = false }
                 }
+                .buttonStyle(.bordered)
+                Button(keyCopied ? "API Key Copied" : "Copy API Key") {
+                    if copyKey() { keyCopied = true }
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .frame(maxWidth: 404)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 1))
-            .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
-
-            if !model.pasted {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.secondary)
-                    .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
-            }
+            Text("Paste the key into Muse’s **API key** field and click **Add**.")
+                .font(.callout)
         }
+        .padding(14)
+        .frame(width: MuseSetupOverlay.size.width, height: MuseSetupOverlay.size.height, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.14)))
         .environment(\.appearsActive, true)
-        .animation(.easeOut(duration: 0.18), value: model.pasted)
-        .frame(width: AgentPasteCoach.size.width, height: AgentPasteCoach.size.height)
     }
 }
-

@@ -23,6 +23,7 @@ import Network
 ///   Minutes --selftest-hud out.png              (the floating bar, in a few states)
 ///   Minutes --selftest-meeting-end [out.png]    (when a meeting counts as over; the popup, drawn)
 ///   Minutes --selftest-calendar-notes           (what goes into a calendar event, and replacing it)
+///   Minutes --selftest-settings out-dir             (each Settings page, light and dark)
 ///   Minutes --selftest-integrations [meeting.json]  (what's sent; a webhook to a local server, commands, Shortcuts)
 ///   Minutes --selftest-mcp                      (the MCP server for agents, run as a child process on throwaway meetings)
 ///   Minutes --selftest-relay http://127.0.0.1:8787  (agents on the web through a running relay, e.g. `wrangler dev`)
@@ -70,6 +71,9 @@ enum SelfTest {
         } else if let i = args.firstIndex(of: "--selftest-onboarding"), i + 1 < args.count {
             let path = args[i + 1]
             run { try await onboardingTest(path) }
+        } else if let i = args.firstIndex(of: "--selftest-settings"), i + 1 < args.count {
+            let path = args[i + 1]
+            run { try await settingsRender(path) }
         } else if let i = args.firstIndex(of: "--selftest-integrations") {
             let path = i + 1 < args.count && !args[i + 1].hasPrefix("--") ? args[i + 1] : nil
             let render = args.firstIndex(of: "--render").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
@@ -242,14 +246,20 @@ enum SelfTest {
             meeting = try decoder.decode(Meeting.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
             out("meeting: \(meeting.displayTitle) · \(meeting.transcript.count) lines")
         }
-        // Web agents: one setup prompt each, holding the address and key; Grok
-        // Bot's fits its prompt link (1,000 characters, a 2,048-character URL)
-        // and decodes back to itself.
+        // Muse takes its key in a separate form. Grok Bot's request fits its
+        // prompt link (1,000 characters, a 2,048-character URL) and decodes
+        // back to itself.
         let relayAddress = "https://minutes-relay.mike-fad.workers.dev/u/abcdefghijklmnopqrstuvwxyz/mcp"
         let relayKey = "mnt_" + String(repeating: "x", count: 43)
         for agent in WebAgent.allCases {
             let prompt = agent.setupPrompt(address: relayAddress, token: relayKey)
-            try check(prompt.contains(relayAddress) && prompt.contains(relayKey), "\(agent.title): the setup prompt has the address and key")
+            try check(prompt.contains(relayAddress), "\(agent.title): the setup prompt has the address")
+            if agent == .muse {
+                try check(!prompt.contains(relayKey) && prompt.contains("Add custom connector") && prompt.contains("Bearer"),
+                          "Muse: the setup prompt directs the API key to the connector form")
+            } else {
+                try check(prompt.contains(relayKey), "\(agent.title): the setup prompt has the key")
+            }
         }
         let grokPrompt = WebAgent.grokBot.setupPrompt(address: relayAddress, token: relayKey + " & ?=#+%")
         let grokLink = WebAgent.grokBot.appLink(prompt: grokPrompt)
@@ -874,6 +884,51 @@ enum SelfTest {
         out("claude code: " + AgentSetup.snippet(.claudeCode))
     }
 
+    /// Every Settings page in its sidebar, light and dark. The selected page is
+    /// put back where it was afterwards.
+    @MainActor static func settingsRender(_ dir: String) async throws {
+        guard let app = AppModel.shared else { throw LLMError.notConfigured("No app model") }
+        let folder = URL(fileURLWithPath: dir, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let oldTab = UserDefaults.standard.object(forKey: SettingsView.tabKey)
+        defer {
+            if let oldTab { UserDefaults.standard.set(oldTab, forKey: SettingsView.tabKey) }
+            else { UserDefaults.standard.removeObject(forKey: SettingsView.tabKey) }
+        }
+
+        func draw(_ view: SettingsView, dark: Bool, _ name: String) async throws {
+            let size = CGSize(width: 900, height: 680)
+            let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -6000, y: -6000), size: size),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let host = NSHostingView(rootView: view.environment(app).background(Color(nsColor: .windowBackgroundColor)))
+            host.frame = NSRect(origin: .zero, size: size)
+            window.contentView = host
+            window.orderFrontRegardless()
+            try await Task.sleep(for: .milliseconds(1200))
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+                throw LLMError.notConfigured("Couldn't draw \(name)")
+            }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            guard let png = rep.representation(using: .png, properties: [:]) else {
+                throw LLMError.notConfigured("Couldn't draw \(name)")
+            }
+            try png.write(to: folder.appendingPathComponent(name))
+            window.orderOut(nil)
+            out("wrote \(name)")
+        }
+
+        let pages = ["general", "recording", "dictation", "storage", "detection",
+                     "calendars", "people", "ai", "models", "agents", "integrations"]
+        for dark in [false, true] {
+            for page in pages {
+                UserDefaults.standard.set(page, forKey: SettingsView.tabKey)
+                try await draw(SettingsView(), dark: dark, "settings-\(page)\(dark ? "-dark" : "").png")
+            }
+        }
+    }
+
     /// Settings › Integrations and the Send sheet, light and dark, with
     /// made-up integrations (nothing saved).
     @MainActor static func integrationsRender(_ dir: String) async throws {
@@ -958,10 +1013,8 @@ enum SelfTest {
                 try await draw(ConnectAgentSheet(preview: (agent, address, "mnt_" + String(repeating: "x", count: 43))),
                                size: CGSize(width: 540, height: h), dark: dark, "add-agent-\(agent.rawValue)\(suffix).png")
             }
-            let coachModel = AgentPasteCoach.Model()
-            coachModel.appName = "Muse"
-            try await draw(AgentPasteCoachCard(model: coachModel),
-                           size: AgentPasteCoach.size, dark: dark, "paste-coach\(suffix).png")
+            try await draw(MuseSetupOverlayCard(copyRequest: { true }, copyKey: { true }, dismiss: {}),
+                           size: MuseSetupOverlay.size, dark: dark, "muse-setup-overlay\(suffix).png")
             try await draw(AgentActivitySheet(entries: Array(sampleLedger.log.reversed()), onClear: {}),
                            size: CGSize(width: 540, height: 420), dark: dark, "agents-activity\(suffix).png")
             try await draw(SendMeetingSheet(meetingID: UUID(), integrationID: claude.id, previewMeeting: MeetingPayload.sample),
@@ -1997,6 +2050,31 @@ enum SelfTest {
         sleepy.step(now: origin + 3601, apps: [:], lastWords: nil, quietMinutes: 5)
         sleepy.step(now: origin + 3630, apps: [:], lastWords: nil, quietMinutes: 5)
         check("time asleep doesn't make a blip a call", sleepy.reason == nil)
+
+        let empty = Meeting(duration: 40)
+        let cleanupOff = AutomaticRecordingFilter(minimumSeconds: 0, discardWithoutSpeech: false)
+        check("automatic recording cleanup is opt-in",
+              cleanupOff.discardReason(for: empty, automaticallyStarted: true) == nil)
+        let noSpeech = AutomaticRecordingFilter(minimumSeconds: 0, discardWithoutSpeech: true)
+        check("an empty automatic recording is discarded",
+              noSpeech.discardReason(for: empty, automaticallyStarted: true) == .noTranscript)
+        check("an empty recording the user started is kept",
+              noSpeech.discardReason(for: empty, automaticallyStarted: false) == nil)
+        var withSpeech = empty
+        withSpeech.transcript = [TranscriptSegment(speaker: .them, start: 5, end: 7, text: "明日は九時です。")]
+        check("speech in any language counts",
+              noSpeech.discardReason(for: withSpeech, automaticallyStarted: true) == nil)
+        let short = AutomaticRecordingFilter(minimumSeconds: 45, discardWithoutSpeech: false)
+        check("an automatic recording below the minimum is discarded even with speech",
+              short.discardReason(for: withSpeech, automaticallyStarted: true) == .tooShort)
+        withSpeech.duration = 45
+        check("an automatic recording at the minimum is kept",
+              short.discardReason(for: withSpeech, automaticallyStarted: true) == nil)
+        var withNotes = empty
+        withNotes.notes = "Send the invoice on Friday."
+        check("automatic recordings with personal notes are kept by both rules",
+              short.discardReason(for: withNotes, automaticallyStarted: true) == nil
+                && noSpeech.discardReason(for: withNotes, automaticallyStarted: true) == nil)
 
         #if DEBUG
         if let path {
