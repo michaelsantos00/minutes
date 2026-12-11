@@ -834,6 +834,32 @@ enum SelfTest {
         try Data("{ not json".utf8).write(to: config)
         try check((try? AgentSetup.connect(.claudeDesktop, file: config)) == nil
                   && String(decoding: try Data(contentsOf: config), as: UTF8.self) == "{ not json", "a config it can't read is left alone")
+
+        // ChatGPT / Codex TOML config: preserves comments & other tables.
+        let toml = root.appendingPathComponent("config.toml")
+        let originalTOML = """
+        # User settings
+        model = "gpt-5"
+
+        [mcp_servers.other]
+        command = "/bin/echo"
+        args = ["hi"]
+        """
+        try Data(originalTOML.utf8).write(to: toml)
+        try AgentSetup.connect(.chatGPT, file: toml)
+        try check(AgentSetup.isConnected(.chatGPT, file: toml), "chatGPT TOML: Minutes is connected")
+        let tomlText = String(decoding: try Data(contentsOf: toml), as: UTF8.self)
+        try check(tomlText.contains("# User settings") && tomlText.contains("[mcp_servers.other]") && tomlText.contains("[mcp_servers.\(AgentSetup.serverName)]"),
+                  "chatGPT TOML: keeps existing settings and comments")
+        try check(FileManager.default.fileExists(atPath: toml.path + ".before-minutes"), "chatGPT TOML: keeps .before-minutes backup")
+        // Reconnecting replaces cleanly without duplicating the table.
+        try AgentSetup.connect(.chatGPT, file: toml)
+        let reconnectedTOML = String(decoding: try Data(contentsOf: toml), as: UTF8.self)
+        try check(reconnectedTOML.components(separatedBy: "[mcp_servers.\(AgentSetup.serverName)]").count == 2, "chatGPT TOML: reconnect does not duplicate")
+        try AgentSetup.disconnect(.chatGPT, file: toml)
+        let afterTOML = String(decoding: try Data(contentsOf: toml), as: UTF8.self)
+        try check(!AgentSetup.isConnected(.chatGPT, file: toml) && afterTOML.contains("[mcp_servers.other]") && afterTOML.contains("# User settings"),
+                  "chatGPT TOML: disconnect removes only Minutes")
         out("claude code: " + AgentSetup.snippet(.claudeCode))
     }
 
@@ -881,16 +907,47 @@ enum SelfTest {
             out("wrote \(name)")
         }
 
+        let address = "https://minutes-relay.mike-fad.workers.dev/u/abcdefghijklmnopqrstuvwxyz/mcp"
+        let sampleLedger = AgentLedger(
+            clients: [
+                "claude-ai": AgentLedger.Client(name: "claude-ai", firstSeen: Date().addingTimeInterval(-86400 * 3), lastSeen: Date().addingTimeInterval(-180), requests: 12),
+                "Grok Bot": AgentLedger.Client(name: "Grok Bot", firstSeen: Date().addingTimeInterval(-3600), lastSeen: Date().addingTimeInterval(-900), requests: 4),
+            ],
+            log: [
+                AgentLedger.Entry(date: Date().addingTimeInterval(-900), client: "Grok Bot", tool: "list_meetings", detail: "since=7d", meetings: ["1", "2", "3"]),
+                AgentLedger.Entry(date: Date().addingTimeInterval(-180), client: "claude-ai", tool: "search", detail: "q=\"pricing\"", meetings: ["1"]),
+            ]
+        )
+        let sampleAgentsState = AgentsSettingsView.PreviewState(
+            access: true,
+            transcripts: true,
+            connectedLocal: [.claudeDesktop],
+            installedLocal: [.claudeDesktop, .chatGPT, .cursor, .claudeCode],
+            grokBotInstalled: true,
+            relayOn: true,
+            relayState: .connected,
+            relayAddress: URL(string: address),
+            relayConnectors: [RelayConnector(name: "Grok Bot", hash: "0000", created: Date().addingTimeInterval(-3600))],
+            ledger: sampleLedger
+        )
+
         for dark in [false, true] {
             let suffix = dark ? "-dark" : ""
             try await draw(IntegrationsSettingsView(), size: CGSize(width: 760, height: 900), dark: dark, "integrations-settings\(suffix).png")
-            try await draw(AgentsSettingsView(), size: CGSize(width: 760, height: 760), dark: dark, "agents-settings\(suffix).png")
-            try await draw(AddRelayConnectorSheet(), size: CGSize(width: 560, height: 330), dark: dark, "add-agent\(suffix).png")
-            let address = "https://minutes-relay.mike-fad.workers.dev/u/abcdefghijklmnopqrstuvwxyz/mcp"
-            for agent in [WebAgent.grokBot, .xai] {
-                try await draw(AddRelayConnectorSheet(preview: (agent, address, "mnt_" + String(repeating: "x", count: 43))),
-                               size: CGSize(width: 560, height: agent == .xai ? 400 : 360), dark: dark, "add-agent-\(agent.rawValue)\(suffix).png")
+            try await draw(AgentsSettingsView(preview: AgentsSettingsView.PreviewState(access: false)),
+                           size: CGSize(width: 760, height: 320), dark: dark, "agents-settings-off\(suffix).png")
+            try await draw(AgentsSettingsView(preview: sampleAgentsState),
+                           size: CGSize(width: 760, height: 730), dark: dark, "agents-settings\(suffix).png")
+            try await draw(ConnectAgentSheet(previewCustomRemote: false),
+                           size: CGSize(width: 540, height: 610), dark: dark, "add-agent\(suffix).png")
+            try await draw(ConnectAgentSheet(previewCustomRemote: true),
+                           size: CGSize(width: 540, height: 270), dark: dark, "add-agent-custom\(suffix).png")
+            for agent in [WebAgent.grokBot, .grokWeb, .xai] {
+                try await draw(ConnectAgentSheet(preview: (agent, address, "mnt_" + String(repeating: "x", count: 43))),
+                               size: CGSize(width: 540, height: agent == .grokWeb ? 470 : 340), dark: dark, "add-agent-\(agent.rawValue)\(suffix).png")
             }
+            try await draw(AgentActivitySheet(entries: Array(sampleLedger.log.reversed()), onClear: {}),
+                           size: CGSize(width: 540, height: 420), dark: dark, "agents-activity\(suffix).png")
             try await draw(SendMeetingSheet(meetingID: UUID(), integrationID: claude.id, previewMeeting: MeetingPayload.sample),
                            size: CGSize(width: 520, height: 420), dark: dark, "send-sheet\(suffix).png")
         }
