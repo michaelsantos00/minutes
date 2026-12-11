@@ -25,6 +25,7 @@ import Network
 ///   Minutes --selftest-calendar-notes           (what goes into a calendar event, and replacing it)
 ///   Minutes --selftest-integrations [meeting.json]  (what's sent; a webhook to a local server, commands, Shortcuts)
 ///   Minutes --selftest-mcp                      (the MCP server for agents, run as a child process on throwaway meetings)
+///   Minutes --selftest-relay http://127.0.0.1:8787  (agents on the web through a running relay, e.g. `wrangler dev`)
 ///   Minutes --selftest-onboarding out-dir        (every page of the welcome guide, light and dark, Min's poses, Min in the main window)
 ///   Minutes --selftest-brand-shots docs/images  (README product shots, from the app's views)
 ///   Minutes --selftest-dictation-pipe speech.wav [--speech …]  (audio before the model is ready isn't lost)
@@ -78,6 +79,8 @@ enum SelfTest {
             }
         } else if args.contains("--selftest-mcp") {
             run { try await mcpTest() }
+        } else if let i = args.firstIndex(of: "--selftest-relay"), i + 1 < args.count, let url = URL(string: args[i + 1]) {
+            run { try await relayTest(url) }
         } else if args.contains("--selftest-calendar-notes") {
             run { try await MainActor.run { try calendarNotesTest() } }
         } else if args.contains("--selftest-popular") {
@@ -369,6 +372,181 @@ enum SelfTest {
     /// The MCP server as agents use it: this binary started with --mcp on a
     /// throwaway meetings folder, spoken to over stdin/stdout, in both the
     /// older (initialize) and stateless (2026-07-28) protocol.
+    /// The relay end to end: this app connected to a running relay (a local
+    /// `wrangler dev` of minutes-relay), agents asking over HTTP, on
+    /// throwaway meetings.
+    static func relayTest(_ base: URL) async throws {
+        func check(_ ok: Bool, _ what: String) throws {
+            out((ok ? "ok    " : "FAIL  ") + what)
+            if !ok { throw IntegrationRunner.Failure(what) }
+        }
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("minutes-relay-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let meetings = root.appendingPathComponent("Meetings")
+        try FileManager.default.createDirectory(at: meetings, withIntermediateDirectories: true)
+        var meeting = MeetingPayload.sample
+        meeting.id = UUID()
+        meeting.title = "Roadmap with Grok"
+        meeting.createdAt = Date().addingTimeInterval(-3600)
+        let folder = meetings.appendingPathComponent(meeting.id.uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(meeting).write(to: folder.appendingPathComponent("meeting.json"))
+
+        let identity = RelayIdentity.random(base: base)
+        let relay = await AgentRelay(test: .init(identity: identity, environment: ["MINUTES_MCP_TEST": root.path]))
+        func waitFor(_ what: String, seconds: Double = 15, _ condition: @MainActor () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(seconds)
+            while !(await condition()) {
+                guard Date() < deadline else { throw IntegrationRunner.Failure("Timed out waiting for: \(what)") }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+
+        let session = URLSession(configuration: .ephemeral)
+        func post(_ body: Any, token: String?, raw: Data? = nil, method: String = "POST") async throws -> (status: Int, json: [String: Any], headers: [AnyHashable: Any]) {
+            var request = URLRequest(url: identity.address)
+            request.httpMethod = method
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+            if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+            if method == "POST" { request.httpBody = try raw ?? JSONSerialization.data(withJSONObject: body) }
+            let (data, response) = try await session.data(for: request)
+            let http = response as! HTTPURLResponse
+            let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            return (http.statusCode, json, http.allHeaderFields)
+        }
+        let modernMeta: [String: Any] = ["io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                         "io.modelcontextprotocol/clientInfo": ["name": "selftest-web", "version": "1"]]
+        func call(_ tool: String, _ args: [String: Any] = [:], id: Any = 1, token: String) async throws -> (status: Int, result: [String: Any], text: String) {
+            let reply = try await post(["jsonrpc": "2.0", "id": id, "method": "tools/call",
+                                        "params": ["name": tool, "arguments": args, "_meta": modernMeta]], token: token)
+            let result = reply.json["result"] as? [String: Any] ?? [:]
+            let text = ((result["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+            return (reply.status, result, text)
+        }
+
+        // Connect, add a connector.
+        await relay.start()
+        try await waitFor("connected") { relay.state == .connected }
+        try check(true, "the app connects to the relay")
+        let token = await relay.addConnector(named: "Grok Bot")
+        try await waitFor("tokens saved") { relay.tokensSaved }
+        try check(token.hasPrefix("mnt_") && token.count > 40, "a connector gets a token")
+
+        // Who gets in.
+        let anonymous = try await post(["jsonrpc": "2.0", "id": 1, "method": "ping"], token: nil)
+        try check(anonymous.status == 401 && (anonymous.headers["Www-Authenticate"] as? String ?? anonymous.headers["WWW-Authenticate"] as? String ?? "").contains("Bearer"),
+                  "no token: 401 with WWW-Authenticate (\(anonymous.status))")
+        let wrong = try await post(["jsonrpc": "2.0", "id": 1, "method": "ping"], token: "mnt_" + AgentRelay.randomSecret())
+        try check(wrong.status == 401, "a wrong token: 401")
+
+        // Both protocol eras through the relay.
+        let discover = try await post(["jsonrpc": "2.0", "id": "d1", "method": "server/discover", "params": ["_meta": modernMeta]], token: token)
+        try check(discover.status == 200 && discover.json["id"] as? String == "d1"
+                  && ((discover.json["result"] as? [String: Any])?["supportedVersions"] as? [String]) == MCPServer.modernVersions,
+                  "server/discover, with the agent's own id back")
+        let hello = try await post(["jsonrpc": "2.0", "id": 7, "method": "initialize",
+                                    "params": ["protocolVersion": "2025-06-18", "capabilities": [:], "clientInfo": ["name": "legacy-web"]]], token: token)
+        try check((hello.json["result"] as? [String: Any])?["protocolVersion"] as? String == "2025-06-18", "initialize (older clients)")
+        let note = try await post(["jsonrpc": "2.0", "method": "notifications/initialized"], token: token)
+        try check(note.status == 202, "a notification: 202 (\(note.status))")
+
+        let list = try await call("list_meetings", token: token)
+        let titles = (list.result["structuredContent"] as? [String: Any])?["meetings"] as? [[String: Any]] ?? []
+        try check(list.status == 200 && titles.first?["title"] as? String == "Roadmap with Grok", "list_meetings through the relay")
+        let full = try await call("get_meeting", ["id": meeting.id.uuidString], token: token)
+        try check(full.text.contains("# Roadmap with Grok") && full.text.contains(MeetingPayload.notice), "get_meeting, with the notice")
+
+        // Several at once, each answered with its own id.
+        let ids = Array(1...6)
+        let answers = try await withThrowingTaskGroup(of: (Int, Int).self) { group in
+            for id in ids {
+                group.addTask {
+                    let r = try await post(["jsonrpc": "2.0", "id": id, "method": "ping", "params": ["_meta": modernMeta]], token: token)
+                    return (id, (r.json["id"] as? NSNumber)?.intValue ?? -1)
+                }
+            }
+            var all: [(Int, Int)] = []
+            for try await pair in group { all.append(pair) }
+            return all
+        }
+        try check(answers.count == ids.count && answers.allSatisfy { $0.0 == $0.1 }, "6 requests at once, each gets its own answer")
+
+        // Not MCP over GET, nothing too large, no batches.
+        let get = try await post([:], token: token, method: "GET")
+        try check(get.status == 405, "GET: 405")
+        // Refused before it's read: a 413, or the connection closed mid-upload.
+        let hugeStatus = (try? await post([:], token: token, raw: Data(count: (1 << 20) + 10)))?.status
+        try check(hugeStatus == nil || hugeStatus == 413, "a request over 1 MiB is refused (\(hugeStatus.map(String.init) ?? "connection closed"))")
+        let batch = try await post([["jsonrpc": "2.0", "id": 1, "method": "ping"]], token: token)
+        try check((batch.json["error"] as? [String: Any])?["code"] as? Int == -32600, "a batch is refused")
+
+        // The access log names the connector, not what the agent calls itself.
+        let ledger = AgentLedger.load(AgentPaths(meetings: meetings, data: root))
+        try check(ledger?.clients["Grok Bot"] != nil && ledger?.clients["selftest-web"] == nil,
+                  "the access log has the connector's name: \(ledger?.clients.keys.sorted() ?? [])")
+
+        // Someone else can't take the address.
+        var thief = URLRequest(url: identity.socketURL)
+        thief.setValue("Bearer \(AgentRelay.randomSecret())", forHTTPHeaderField: "Authorization")
+        let stolen = session.webSocketTask(with: thief)
+        stolen.resume()
+        let refused: Bool
+        do {
+            _ = try await stolen.receive()
+            refused = false
+        } catch {
+            refused = (stolen.response as? HTTPURLResponse)?.statusCode == 401
+        }
+        try check(refused, "another Mac's secret can't connect to the address")
+        try check(await relay.state == .connected, "and this Mac stays connected")
+
+        // While the Mac is away.
+        await relay.stop()
+        try await Task.sleep(for: .milliseconds(500))
+        let away = try await call("list_meetings", token: token)
+        try check(away.status == 200 && away.result["isError"] as? Bool == true && away.text.contains("isn't reachable"),
+                  "Mac away: the tool call says so (\(away.text.prefix(60)))")
+        let awayDiscover = try await post(["jsonrpc": "2.0", "id": 2, "method": "server/discover"], token: token)
+        try check((awayDiscover.json["error"] as? [String: Any])?["message"] as? String != nil, "Mac away: other requests get an error")
+        let awayWrong = try await post(["jsonrpc": "2.0", "id": 1, "method": "ping"], token: "mnt_nope")
+        try check(awayWrong.status == 401, "Mac away: a wrong token is still turned away")
+
+        // Back, then a connector removed.
+        await relay.start()
+        try await waitFor("connected again") { relay.state == .connected }
+        let back = try await call("list_meetings", token: token)
+        try check(back.result["isError"] as? Bool != true, "reconnected")
+        let second = await relay.addConnector(named: "Grok Bot")
+        try check(await relay.connectors.last?.name == "Grok Bot 2", "a second connector with the same name is numbered")
+        let first = await relay.connectors.first!.id
+        await relay.removeConnector(first)
+        try await waitFor("tokens saved after removing") { relay.tokensSaved }
+        let removed = try await post(["jsonrpc": "2.0", "id": 1, "method": "ping"], token: token)
+        try check(removed.status == 401, "a removed connector's token stops working")
+        let still = try await post(["jsonrpc": "2.0", "id": 1, "method": "ping", "params": ["_meta": modernMeta]], token: second)
+        try check(still.status == 200, "the other connector keeps working")
+
+        // A new address: the old one is forgotten by the relay.
+        let oldAddress = identity.address
+        await relay.newAddress()
+        try await waitFor("connected at the new address") { relay.state == .connected }
+        let newAddress = await relay.address
+        let leftOver = await relay.connectors
+        try check(newAddress != oldAddress && leftOver.isEmpty, "a new address, without connectors")
+        var reclaim = URLRequest(url: identity.socketURL)
+        reclaim.setValue("Bearer \(AgentRelay.randomSecret())", forHTTPHeaderField: "Authorization")
+        let reclaimed = session.webSocketTask(with: reclaim)
+        reclaimed.resume()
+        reclaimed.sendPing { _ in }
+        try await Task.sleep(for: .milliseconds(500))
+        try check((reclaimed.response as? HTTPURLResponse)?.statusCode == 101, "the old address was given up")
+        reclaimed.cancel(with: .normalClosure, reason: nil)
+        await relay.stop()
+    }
+
     static func mcpTest() async throws {
         func check(_ ok: Bool, _ what: String) throws {
             out((ok ? "ok    " : "FAIL  ") + what)

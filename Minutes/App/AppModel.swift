@@ -17,6 +17,8 @@ final class AppModel {
     let detector = CallDetector()
     let meetingEnd = MeetingEndMonitor()
     let dictation = DictationController()
+    /// Agents on the web (Grok Bot…) reach Minutes through the relay.
+    let relay = AgentRelay()
     /// A `var` only so a self-test can draw Settings with made-up integrations.
     var integrations = IntegrationStore()
     var alertMessage: String?
@@ -56,6 +58,7 @@ final class AppModel {
             // Load a kept model now, and follow the setting from here on.
             MLXUsage.applyKeepLoaded()
             syncAgentStatus()
+            relay.follow()
             keepLoadedObserver = NotificationCenter.default.addObserver(
                 forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
                     MainActor.assumeIsolated { MLXUsage.applyKeepLoaded() }

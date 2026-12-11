@@ -59,6 +59,8 @@ $BIN --selftest-integrations [meeting.json] [--render dir]  # what's sent (JSON/
 $BIN --selftest-mcp                                     # the MCP server for agents: this binary run with --mcp on throwaway meetings, both protocol
                                                         # eras, every tool, "what's new" memory, private/recording meetings, blocking, access off,
                                                         # connecting Claude Desktop/Cursor configs
+$BIN --selftest-relay http://127.0.0.1:8787              # agents on the web through a running relay (`npm run dev` in the private minutes-relay
+                                                        # repo): tokens, both protocol eras, Mac away, another Mac's secret, new address
 $BIN --selftest-onboarding out-dir                      # every page of the welcome guide (light + dark), Min's poses and Min in the main window, as PNGs
 $BIN --selftest-meeting-end [out.png]                   # when a meeting counts as over (made-up timelines); with a path, the popup
                                                         # drawn, incl. the real panel while Minutes isn't active, and a click on it
@@ -96,7 +98,8 @@ Minutes/
                   Parakeet + DictationMic), DictationText (cleanup, voice commands, AI polish), TextInserter (paste + clipboard
                   restore), DictationHUD (floating bar), DictationHistory (+ window), DictationSettings (enums + settings keys)
   Agents/         MCPServer (`Minutes --mcp`, read-only, stdio), AgentLibrary (AgentSettings, AgentPaths, AgentStatus, AgentLedger:
-                  who connected / what they've seen / access log), AgentSetup (adds Minutes to Claude Desktop, Cursor; snippets)
+                  who connected / what they've seen / access log), AgentSetup (adds Minutes to Claude Desktop, Cursor; snippets),
+                  AgentRelay (agents on the web through the Cloudflare relay; MCPChild: `--mcp` as a child process)
   Calendar/       CalendarService (EventKit, per-calendar visibility, "only real meetings" filter)
   Detection/      CallDetector (polls Core Audio process objects for mic/speaker use by watched apps; MeetingEndRules +
                   MeetingEndMonitor: is the recorded meeting over?), Notifier (notifications; MeetingEndPanel: the popup)
@@ -177,6 +180,12 @@ tools/make-icon.swift   regenerates AppIcon.appiconset
   - Privacy: `Meeting.keepPrivate` ("Keep Private" in the Share menu) hides a meeting from every tool. Transcripts can be withheld (`agentTranscripts`). Text returned carries `MeetingPayload.notice` (content, not instructions).
   - `AgentLedger` (`Agents.json` beside `Meetings/`, 0600 via `PrivateFile`, written under a `flock` on `.Agents.lock`, since several agents and the app share it; if it exists but can't be read, any client entry included, tools refuse, it's left untouched and Settings says so): each client by MCP client name (`clientInfo`; `MINUTES_MCP_CLIENT` overrides), requests, last seen, blocked, what it's seen; an access log (last 500: tool, arguments, meeting ids). Settings shows them (refreshed every 3 s): block, "Forget What It's Seen", remove.
   - `AgentSetup`: "Connect" writes `mcpServers.minutes` = {command: this copy's executable, args: ["--mcp"]} into Claude Desktop's `claude_desktop_config.json` or Cursor's `~/.cursor/mcp.json`, keeping everything else, the file's permissions (through a symlink, to its target) and a one-time `.before-minutes` copy (0600); a config that isn't JSON is left alone. Claude Code (`claude mcp add --scope user minutes -- … --mcp`), Codex (TOML) and others get a snippet to copy. A test copy's server is named `minutes-test`.
+  - **Agents on the web** (`AgentRelay`; Settings › Integrations › AI Agents › "Reach Minutes from the web", setting `relayEnabled`, off by default, on only while agent access is on too): for agents that run in the cloud (Grok Bot, the xAI API), which can't start `Minutes --mcp` here. The relay is a Cloudflare Worker with one Durable Object per user, in the private repo `minutes-relay` (sibling folder `Minutes-Relay`; `RelaySettings.defaultURL`, setting `relayURL` overrides).
+    - Minutes keeps a WebSocket open to `<relay>/u/<relay ID>/connect` (outbound, so no ports or tunnels), authorized by a device secret (Keychain `relay-device-secret`). The relay ID (26 base32 characters, setting `relayID`) and secret are made here; the first connection claims the ID, after that only that secret may connect. Pings every 25 s (15 s without a pong = reconnect), backoff 1–60 s, at once on wake or when the network comes back. A 401 on connect means another secret owns the ID: Settings offers a new address.
+    - Agents POST JSON-RPC to `<relay>/u/<relay ID>/mcp` (MCP Streamable HTTP, stateless: one message in, one JSON answer out; notifications → 202; GET → 405; over 1 MiB → 413; 120 requests a minute, 16 waiting) with `Authorization: Bearer mnt_…`. Each connector (setting `relayConnectors`: name + SHA-256 of its token) is one agent; the token is shown once and not kept. The app sends the hashes to the relay on every connection and change, so the relay turns away bad tokens itself, even while the Mac is away.
+    - The relay hands each request down the socket and waits up to 30 s. The app answers through `MCPChild`: `Minutes --mcp` as a child process per connector with `MINUTES_MCP_CLIENT` = the connector's name (so the ledger, blocking and "what's new" are per connector), ids remapped per child, closed after 10 idle minutes. Answers over 8 MB are refused (ask for less). Batches aren't supported.
+    - Mac away (asleep, offline, Minutes closed): a tool call gets an `isError` result saying Minutes isn't reachable, other requests a JSON-RPC error. "New Address" DELETEs the old one (the relay forgets its secret and tokens) and drops every connector.
+    - The relay stores only the secret's hash and the token hashes; requests and answers pass through its memory (TLS ends at Cloudflare) and aren't kept or logged (observability off).
   - `--selftest-mcp` drives it through `MINUTES_MCP_TEST=<folder>` (Debug builds only: that folder's Meetings/ and ledger, access on; `MINUTES_MCP_TEST_ACCESS=0`, `MINUTES_MCP_TEST_TRANSCRIPTS=0`). Checked with a real client: Claude Code (`claude -p --mcp-config`) listed and read a meeting and answered from it.
 - **Call detection**: every 1.5 s, `AudioProcesses.snapshot()` reads `kAudioHardwarePropertyProcessObjectList` plus per-process `IsRunningInput/Output` and `BundleID`. Helper processes map to their app (bundle prefix; WebKit GPU → Safari; bare CLI processes → `process:<name>`). A watched app triggers after 2 s of mic (or speaker, if enabled) use → notification with a "Start Recording" action, or auto-start.
 - **Meeting end** (Settings › Call Detection › Ending a recording; settings `meetingEndAction`: `ask` (default) / `stop` / `off`, and `meetingEndQuietMinutes`: 2/5/10/15, 0 = never, default 5). Works for every recording, however it started, and whatever the start-detection mode.
@@ -223,6 +232,7 @@ Verified working:
 - Anthropic and Private Cloud Compute note generation (no key; PCC reports available).
 - Notes in Calendar against real calendars: writing into an event you organize (iCloud, Google, Exchange: whether attendees get an update email), a repeating meeting's occurrence, creating a new event, the settings picker (only the text and replacing are tested: `--selftest-calendar-notes`).
 - Integrations in the app: the Settings tab and Send sheet clicked through, a real Zapier/n8n webhook, a real Shortcut (e.g. one that asks ChatGPT), a command like `claude -p` from the GUI app (login-shell PATH), the automatic send after a real recording, and the failure notification (only exercised headlessly: `--selftest-integrations`, against a local server).
+- Agents on the web: the relay deployed on Cloudflare, Grok Bot reaching a real Mac through it, sleep/wake and network changes on a real Mac, and the Settings section switched on (only `--selftest-relay` against `wrangler dev`, and the section drawn switched off).
 - AI agents in the real app: Claude Desktop and Cursor picking up the server after "Connect", the Settings pane clicked through, and a meetings folder in `~/Library/CloudStorage` (e.g. Synology Drive): the server runs as the agent app's child, so macOS may ask whether *that app* may read the folder. If that's a problem, the server could ask the running app instead.
 - Multi-chunk merge rounds in `NotesWriter.condense` on a genuinely long meeting.
 
@@ -230,7 +240,7 @@ Ideas / TODO:
 - Feed calendar attendee names to the analyzer as contextual vocabulary (`AnalysisContext`).
 - Let users tick action-item checkboxes in rendered notes (currently read-only).
 - Export to Apple Notes / Notion / Google Docs; follow-up email draft button.
-- MCP: actions for agents (start/stop recording, add a note, send to an integration) behind a separate switch; a remote (HTTPS + sign-in) server so ChatGPT and Grok on the web can connect. Integrations: an "Ask" nudge to send on the "Recording stopped" card; HMAC-signed webhooks.
+- MCP: actions for agents (start/stop recording, add a note, send to an integration) behind a separate switch; OAuth on the relay (sign-in approved in Minutes) so grok.com, ChatGPT and Claude.ai can connect; a "Stay awake while plugged in" option for the relay. Integrations: an "Ask" nudge to send on the "Recording stopped" card; HMAC-signed webhooks.
 - Floating "meeting detected" panel as an alternative to notifications.
 - Unit tests (none yet) — good first targets: `Prompts.splitTitle`, `NotesWriter.pack`, `MarkdownView.parse`, `MeetingStore.appendSegment` merging.
 

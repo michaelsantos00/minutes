@@ -483,6 +483,8 @@ struct AgentsSettingsView: View {
                 }
             }
 
+            RelaySettingsSection(access: access)
+
             Section {
                 if ledgerUnreadable {
                     Text("Minutes can't read its list of agents (\(AgentPaths.app.ledger.path)), so agents get nothing until it's fixed or removed.")
@@ -614,5 +616,170 @@ struct AgentsSettingsView: View {
     private func remove(_ name: String) {
         AgentLedger.update(AgentPaths.app) { $0.clients.removeValue(forKey: name) }
         reload()
+    }
+}
+
+// MARK: - Agents on the web (the relay)
+
+/// "Reach Minutes from the web": the switch, the connection, the address and
+/// the connectors (one token per agent).
+struct RelaySettingsSection: View {
+    let access: Bool
+    @Environment(AppModel.self) private var app
+    @AppStorage(RelaySettings.Key.enabled) private var relayOn = false
+    @State private var adding = false
+    @State private var confirmNewAddress = false
+    @State private var copiedAddress = false
+
+    var body: some View {
+        let relay = app.relay
+        Section {
+            Toggle(isOn: $relayOn) {
+                Text("Reach Minutes from the web")
+                Text("For agents that run in the cloud, like Grok Bot. They reach this Mac through Minutes' relay while Minutes is open and the Mac is awake.")
+            }
+            .disabled(!access)
+            if relayOn && access {
+                LabeledContent("Status") {
+                    HStack(spacing: 6) {
+                        Circle().fill(statusColor(relay.state)).frame(width: 8, height: 8)
+                        Text(statusText(relay))
+                    }
+                }
+                if case .refused = relay.state {
+                    Button("Get a New Address…") { confirmNewAddress = true }
+                }
+                if let address = relay.address {
+                    LabeledContent("Address") {
+                        HStack {
+                            Text(address.absoluteString)
+                                .font(.callout.monospaced())
+                                .textSelection(.enabled)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Button(copiedAddress ? "Copied" : "Copy") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(address.absoluteString, forType: .string)
+                                copiedAddress = true
+                            }
+                        }
+                    }
+                }
+                ForEach(relay.connectors) { connector in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(connector.name)
+                            Text("Added \(connector.created.formatted(date: .abbreviated, time: .omitted))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Remove", role: .destructive) { relay.removeConnector(connector.id) }
+                    }
+                }
+                HStack {
+                    Button("Add Connector…") { adding = true }
+                    Spacer()
+                    Menu {
+                        Button("New Address…") { confirmNewAddress = true }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+            }
+        } header: {
+            Text("Agents on the web")
+        } footer: {
+            Text("Each agent gets its own token, so you can remove one without the others. The relay passes requests to this Mac and keeps none of them; what agents read goes to their AI service.")
+        }
+        .sheet(isPresented: $adding) { AddRelayConnectorSheet() }
+        .confirmationDialog("Get a new address?", isPresented: $confirmNewAddress) {
+            Button("New Address", role: .destructive) { Task { await relay.newAddress() } }
+        } message: {
+            Text("Agents using the current address and tokens stop working, and you'll need to add them again.")
+        }
+    }
+
+    private func statusColor(_ state: AgentRelay.State) -> Color {
+        switch state {
+        case .connected: .green
+        case .connecting, .waiting: .orange
+        case .refused: .red
+        case .off: .secondary
+        }
+    }
+
+    private func statusText(_ relay: AgentRelay) -> String {
+        switch relay.state {
+        case .off: return "Off"
+        case .connecting: return "Connecting…"
+        case .connected:
+            if let last = relay.lastRequest { return "Connected · last request \(last.formatted(.relative(presentation: .named)))" }
+            return "Connected"
+        case .waiting(let reason, let at): return "Not connected (\(reason)) · trying again \(at.formatted(.relative(presentation: .named)))"
+        case .refused(let reason): return reason
+        }
+    }
+}
+
+/// Names a connector, then shows its token once, with how to add it to Grok Bot.
+struct AddRelayConnectorSheet: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = "Grok Bot"
+    @State private var token: String?
+    @State private var copied: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let token, let address = app.relay.address {
+                Text("Add “\(name)” to the agent").font(.headline)
+                Text("In Grok Bot: Connect apps › Add a custom connector › Remote HTTPS. Paste the address as the server URL and the header under HTTP headers. Other agents: the address is an MCP server (Streamable HTTP) with a bearer token.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                copyRow("Server URL", address.absoluteString)
+                copyRow("Header", "Authorization: Bearer \(token)")
+                copyRow("Token", token)
+                Text("Copy the token now: Minutes doesn't keep it. If it's lost, remove this connector and add a new one.")
+                    .font(.caption).foregroundStyle(.orange)
+                HStack {
+                    Spacer()
+                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                }
+            } else {
+                Text("Add a connector").font(.headline)
+                TextField("Name", text: $name, prompt: Text("Grok Bot"))
+                Text("The name shows in the access log, where you can also block it.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("Add") {
+                        token = app.relay.addConnector(named: name)
+                        name = app.relay.connectors.last?.name ?? name
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(name.trimmed.isEmpty)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+    }
+
+    private func copyRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label).font(.caption).foregroundStyle(.secondary)
+                Text(value).font(.callout.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer()
+            Button(copied == label ? "Copied" : "Copy") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(value, forType: .string)
+                copied = label
+            }
+        }
     }
 }
