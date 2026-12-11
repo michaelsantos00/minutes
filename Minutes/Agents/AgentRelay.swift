@@ -28,7 +28,7 @@ enum RelaySettings {
         static let url = "relayURL"
     }
 
-    static let defaultURL = URL(string: "https://minutes-relay.devenio.workers.dev")!
+    static let defaultURL = URL(string: "https://minutes-relay.mike-fad.workers.dev")!
     static let secretAccount = "relay-device-secret"
 }
 
