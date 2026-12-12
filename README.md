@@ -147,6 +147,8 @@ There are about twenty, covering file and live transcription, speakers and peopl
 
 `./scripts/release.sh` builds with the hardened runtime, signs with your Developer ID, has Apple notarize the app and the disk image, staples both and writes `build/release/Minutes-<version>.dmg` with its SHA-256. It needs a Developer ID Application certificate (named in `Config/Signing.local.xcconfig`) and notarization credentials: either `NOTARY_PROFILE` (saved with `xcrun notarytool store-credentials`) or an App Store Connect API key in `NOTARY_KEY`, `NOTARY_KEY_ID` and `NOTARY_ISSUER`. `--no-notarize` builds and signs only. The version lives in `project.yml`.
 
+Install `dmgbuild` for the Finder installer layout with `pipx install dmgbuild==1.6.5`, or set `DMGBUILD` to an executable in a Python virtual environment. To preview the installer with an existing app build, run `./scripts/package-dmg.sh /path/to/Minutes.app /tmp/Minutes-preview.dmg`.
+
 ### Models and their licenses
 
 Minutes works out of the box with the models built into macOS. Optional models download from Settings › Models, each under its own license:
