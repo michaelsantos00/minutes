@@ -70,6 +70,8 @@ struct AppSettings {
         /// Keep the downloaded (MLX) model in memory all the time.
         static let keepModelLoaded = "keepModelLoaded"
         static let callDetection = "callDetection"
+        static let automaticRecordingMinimumSeconds = "automaticRecordingMinimumSeconds"
+        static let discardAutomaticRecordingsWithoutSpeech = "discardAutomaticRecordingsWithoutSpeech"
         /// What to do when a recorded meeting seems over: a `MeetingEndAction`.
         static let meetingEnd = "meetingEndAction"
         /// Minutes without a word before a meeting counts as over; 0 = never.
@@ -125,6 +127,8 @@ struct AppSettings {
             Key.localContext: defaultLocalContext,
             Key.keepModelLoaded: false,
             Key.callDetection: "notify",
+            Key.automaticRecordingMinimumSeconds: 0,
+            Key.discardAutomaticRecordingsWithoutSpeech: false,
             Key.meetingEnd: MeetingEndAction.ask.rawValue,
             Key.quietMinutes: 5,
             Key.onlyMeetingEvents: false,
@@ -159,6 +163,10 @@ struct AppSettings {
     var notesCalendar: String { d.string(forKey: Key.notesCalendar) ?? "" }
     /// "notify", "auto" or "off"
     var callDetection: String { d.string(forKey: Key.callDetection) ?? "notify" }
+    var automaticRecordingFilter: AutomaticRecordingFilter {
+        AutomaticRecordingFilter(minimumSeconds: d.integer(forKey: Key.automaticRecordingMinimumSeconds),
+                                 discardWithoutSpeech: d.bool(forKey: Key.discardAutomaticRecordingsWithoutSpeech))
+    }
     var meetingEnd: MeetingEndAction { MeetingEndAction(rawValue: d.string(forKey: Key.meetingEnd) ?? "") ?? .ask }
     var quietMinutes: Int { max(0, d.integer(forKey: Key.quietMinutes)) }
     var provider: String { d.string(forKey: Key.provider) ?? Self.defaultProvider }

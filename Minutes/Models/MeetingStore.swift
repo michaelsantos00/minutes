@@ -22,6 +22,7 @@ final class MeetingStore {
     private let log = Logger(subsystem: "com.devenio.Minutes", category: "store")
     @ObservationIgnored private var saveTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var exportTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var savedFolders: [UUID: [URL]] = [:]
     /// What the readable files were last written from, to skip rewriting them.
     @ObservationIgnored private var exportKeys: [UUID: Int] = [:]
     /// Saves wait while meetings are being moved to another folder.
@@ -33,6 +34,9 @@ final class MeetingStore {
     static let defaultRoot = AppFolder.data.appendingPathComponent("Meetings", isDirectory: true)
 
     var isDefaultFolder: Bool { rootURL.standardizedFileURL == Self.defaultRoot.standardizedFileURL }
+    private var recentlyDeletedFolder: URL {
+        rootURL.appendingPathComponent("Recently Deleted", isDirectory: true)
+    }
 
     /// - Parameter rootURL: another folder, for self-tests.
     init(rootURL: URL? = nil) {
@@ -78,9 +82,10 @@ final class MeetingStore {
     }
 
     func folder(for id: UUID) -> URL {
-        let url = rootURL.appendingPathComponent(id.uuidString, isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
+        if let folders = savedFolders[id], folders.count == 1, let folder = folders.first {
+            return folder
+        }
+        return rootURL.appendingPathComponent(id.uuidString, isDirectory: true)
     }
 
     // MARK: Mutation
@@ -180,14 +185,95 @@ final class MeetingStore {
         meetings.filter { $0.voices.contains { $0.personID == personID } }.count
     }
 
-    func delete(_ id: UUID) {
+    enum DeletionError: LocalizedError {
+        case moving
+        case duplicate
+        case unavailable
+        case invalidRecoveryFolder
+
+        var errorDescription: String? {
+            switch self {
+            case .moving: "Wait for Minutes to finish moving the meetings folder, then try again."
+            case .duplicate: "More than one folder contains this meeting. Check the meetings folder in Finder."
+            case .unavailable: "Minutes couldn’t open the meetings folder. Check that it’s available and try again."
+            case .invalidRecoveryFolder: "Minutes couldn’t use Recently Deleted. Check for a conflicting item in the meetings folder."
+            }
+        }
+    }
+
+    enum DeletionDestination {
+        case trash(URL?)
+        case recentlyDeleted(URL)
+    }
+
+    @discardableResult
+    func delete(_ id: UUID, trash: (URL) throws -> URL? = MeetingStore.trashInFinder) throws -> DeletionDestination? {
+        guard self[id] != nil else { return nil }
+        guard !moving else { throw DeletionError.moving }
+        guard (savedFolders[id]?.count ?? 0) <= 1 else { throw DeletionError.duplicate }
+        let destination = try moveForDeletion(folder(for: id), trash: trash)
         meetings.removeAll { $0.id == id }
         if selectedID == id { selectedID = nil }
-        saveTasks[id]?.cancel()
-        exportTasks[id]?.cancel()
+        saveTasks.removeValue(forKey: id)?.cancel()
+        exportTasks.removeValue(forKey: id)?.cancel()
         exportKeys[id] = nil
-        let folder = rootURL.appendingPathComponent(id.uuidString, isDirectory: true)
-        try? FileManager.default.trashItem(at: folder, resultingItemURL: nil)
+        savedFolders[id] = nil
+        return destination
+    }
+
+    private nonisolated static func trashInFinder(_ folder: URL) throws -> URL? {
+        var destination: NSURL?
+        try FileManager.default.trashItem(at: folder, resultingItemURL: &destination)
+        return destination as URL?
+    }
+
+    nonisolated static func isInCloudStorage(_ folder: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        let cloudStorage = home.appendingPathComponent("Library/CloudStorage", isDirectory: true).resolvingSymlinksInPath()
+        let path = folder.resolvingSymlinksInPath().path
+        return path == cloudStorage.path || path.hasPrefix(cloudStorage.path + "/")
+    }
+
+    private func moveForDeletion(_ folder: URL, trash: (URL) throws -> URL?) throws -> DeletionDestination? {
+        if Self.isInCloudStorage(rootURL) {
+            guard try containsFolder(folder) else { return nil }
+            return .recentlyDeleted(try moveToRecentlyDeleted(folder))
+        }
+
+        do {
+            return .trash(try trash(folder))
+        } catch let error as CocoaError {
+            log.info("Couldn't move meeting to Trash (Cocoa error \(error.code.rawValue))")
+            guard try containsFolder(folder) else { return nil }
+            guard error.code == .fileReadUnknown || error.code == .featureUnsupported else { throw error }
+            return .recentlyDeleted(try moveToRecentlyDeleted(folder))
+        }
+    }
+
+    private func containsFolder(_ folder: URL) throws -> Bool {
+        guard let remaining = try? FileManager.default.contentsOfDirectory(atPath: rootURL.path) else {
+            throw DeletionError.unavailable
+        }
+        return remaining.contains(folder.lastPathComponent)
+    }
+
+    private func moveToRecentlyDeleted(_ folder: URL) throws -> URL {
+        let files = FileManager.default
+        let recovery = recentlyDeletedFolder
+        do {
+            try files.createDirectory(at: recovery, withIntermediateDirectories: false)
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {}
+        let properties = try recovery.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard properties.isDirectory == true, properties.isSymbolicLink != true,
+              !files.fileExists(atPath: recovery.appendingPathComponent("meeting.json").path) else {
+            throw DeletionError.invalidRecoveryFolder
+        }
+
+        var destination = recovery.appendingPathComponent(folder.lastPathComponent, isDirectory: true)
+        if files.fileExists(atPath: destination.path) {
+            destination = recovery.appendingPathComponent("\(folder.lastPathComponent) \(UUID().uuidString)", isDirectory: true)
+        }
+        try files.moveItem(at: folder, to: destination)
+        return destination
     }
 
     // MARK: Persistence
@@ -198,6 +284,7 @@ final class MeetingStore {
         let folders = (try? FileManager.default.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: nil)) ?? []
         var loaded: [Meeting] = []
         var unreadable: [URL] = []
+        var foldersByID: [UUID: [URL]] = [:]
         for folder in folders {
             let file = folder.appendingPathComponent("meeting.json")
             guard FileManager.default.fileExists(atPath: file.path) else { continue }
@@ -206,12 +293,14 @@ final class MeetingStore {
                 // The folder name is where it gets saved, so it wins over the stored id.
                 if let folderID = UUID(uuidString: folder.lastPathComponent) { meeting.id = folderID }
                 loaded.append(meeting)
+                foldersByID[meeting.id, default: []].append(folder)
             } catch {
                 unreadable.append(folder)
                 log.error("Couldn't read \(file.path, privacy: .public): \(String(describing: error), privacy: .public)")
                 print("[Minutes] Couldn't read \(file.path): \(error)")
             }
         }
+        savedFolders = foldersByID
         meetings = loaded.sorted { $0.createdAt > $1.createdAt }
         unreadableFolders = unreadable.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
@@ -250,7 +339,17 @@ final class MeetingStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
             let data = try encoder.encode(meeting)
-            try data.write(to: folder(for: id).appendingPathComponent("meeting.json"), options: .atomic)
+            let folder = folder(for: id)
+            let file = folder.appendingPathComponent("meeting.json")
+            let files = FileManager.default
+            let firstSave = savedFolders[id] == nil
+            if firstSave {
+                try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            } else if !files.fileExists(atPath: file.path) {
+                return
+            }
+            try data.write(to: file, options: .atomic)
+            if firstSave { savedFolders[id] = [folder] }
         } catch {
             print("[Minutes] Failed to save meeting \(id): \(error)")
         }
@@ -265,6 +364,7 @@ final class MeetingStore {
         let meeting = meetings[index]
         let settings = AppSettings.current
         let folder = folder(for: id)
+        guard FileManager.default.fileExists(atPath: folder.appendingPathComponent("meeting.json").path) else { return }
 
         // Skip when nothing that goes into the files has changed.
         var hasher = Hasher()

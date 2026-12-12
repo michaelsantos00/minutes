@@ -219,7 +219,7 @@ final class CallDetector {
 
             let event = app.calendar.currentEvent()
             if mode == "auto" {
-                app.startFromDetection(w.bundleID, openWindow: false)
+                app.startFromDetection(w.bundleID, automatically: true)
                 let ending = switch AppSettings.current.meetingEnd {
                 case .ask: "Minutes will ask to stop when the call ends."
                 case .stop: "Minutes will stop when the call ends."
@@ -531,6 +531,10 @@ final class MeetingEndMonitor {
 
     func dismiss() {
         show(nil)
+    }
+
+    func dismissStoppedCard(for id: UUID) {
+        if meetingID == id, case .stopped = card { show(nil) }
     }
 
     /// The recording was stopped some other way.

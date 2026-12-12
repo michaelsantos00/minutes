@@ -12,6 +12,7 @@ import Network
 ///   Minutes --selftest-relabel call.wav [--engine parakeet-ultra]
 ///   Minutes --selftest-people first.wav second.wav [other.wav…] [--engine parakeet-ultra]
 ///   Minutes --selftest-files meeting.json [--out dir]  (every notes/transcript format, rename cleanup, moving folders)
+///   Minutes --selftest-delete-meeting            (Trash and reopen disposable meeting folders)
 ///   Minutes --selftest-popular                  (top 10 on Hugging Face)
 ///   Minutes --selftest-echo [them.wav me.wav] [--engine parakeet-ultra]  (echo removal; with two
 ///                                               recordings, a call on speakers where your mic hears them)
@@ -23,8 +24,10 @@ import Network
 ///   Minutes --selftest-hud out.png              (the floating bar, in a few states)
 ///   Minutes --selftest-meeting-end [out.png]    (when a meeting counts as over; the popup, drawn)
 ///   Minutes --selftest-calendar-notes           (what goes into a calendar event, and replacing it)
+///   Minutes --selftest-settings out-dir             (each Settings page, light and dark)
 ///   Minutes --selftest-integrations [meeting.json]  (what's sent; a webhook to a local server, commands, Shortcuts)
 ///   Minutes --selftest-mcp                      (the MCP server for agents, run as a child process on throwaway meetings)
+///   Minutes --selftest-relay http://127.0.0.1:8787  (agents on the web through a running relay, e.g. `wrangler dev`)
 ///   Minutes --selftest-onboarding out-dir        (every page of the welcome guide, light and dark, Min's poses, Min in the main window)
 ///   Minutes --selftest-brand-shots docs/images  (README product shots, from the app's views)
 ///   Minutes --selftest-dictation-pipe speech.wav [--speech …]  (audio before the model is ready isn't lost)
@@ -44,6 +47,8 @@ enum SelfTest {
         } else if let i = args.firstIndex(of: "--selftest-files"), i + 1 < args.count {
             let path = args[i + 1]
             run { try await filesTest(path) }
+        } else if args.contains("--selftest-delete-meeting") {
+            run { try await deleteMeetingTest() }
         } else if args.contains("--selftest-dictation-text") {
             run { try await dictationTextTest() }
         } else if let i = args.firstIndex(of: "--selftest-dictation"), i + 1 < args.count {
@@ -69,6 +74,9 @@ enum SelfTest {
         } else if let i = args.firstIndex(of: "--selftest-onboarding"), i + 1 < args.count {
             let path = args[i + 1]
             run { try await onboardingTest(path) }
+        } else if let i = args.firstIndex(of: "--selftest-settings"), i + 1 < args.count {
+            let path = args[i + 1]
+            run { try await settingsRender(path) }
         } else if let i = args.firstIndex(of: "--selftest-integrations") {
             let path = i + 1 < args.count && !args[i + 1].hasPrefix("--") ? args[i + 1] : nil
             let render = args.firstIndex(of: "--render").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
@@ -78,6 +86,8 @@ enum SelfTest {
             }
         } else if args.contains("--selftest-mcp") {
             run { try await mcpTest() }
+        } else if let i = args.firstIndex(of: "--selftest-relay"), i + 1 < args.count, let url = URL(string: args[i + 1]) {
+            run { try await relayTest(url) }
         } else if args.contains("--selftest-calendar-notes") {
             run { try await MainActor.run { try calendarNotesTest() } }
         } else if args.contains("--selftest-popular") {
@@ -239,6 +249,29 @@ enum SelfTest {
             meeting = try decoder.decode(Meeting.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
             out("meeting: \(meeting.displayTitle) · \(meeting.transcript.count) lines")
         }
+        // Muse takes its key in a separate form. Grok Bot's request fits its
+        // prompt link (1,000 characters, a 2,048-character URL) and decodes
+        // back to itself.
+        let relayAddress = "https://minutes-relay.mike-fad.workers.dev/u/abcdefghijklmnopqrstuvwxyz/mcp"
+        let relayKey = "mnt_" + String(repeating: "x", count: 43)
+        for agent in WebAgent.allCases {
+            let prompt = agent.setupPrompt(address: relayAddress, token: relayKey)
+            try check(prompt.contains(relayAddress), "\(agent.title): the setup prompt has the address")
+            if agent == .muse {
+                try check(!prompt.contains(relayKey) && prompt.contains("Add custom connector") && prompt.contains("Bearer"),
+                          "Muse: the setup prompt directs the API key to the connector form")
+            } else {
+                try check(prompt.contains(relayKey), "\(agent.title): the setup prompt has the key")
+            }
+        }
+        let grokPrompt = WebAgent.grokBot.setupPrompt(address: relayAddress, token: relayKey + " & ?=#+%")
+        let grokLink = WebAgent.grokBot.appLink(prompt: grokPrompt)
+        try check(grokPrompt.count <= 1000, "Grok Bot: the request fits its link (\(grokPrompt.count) characters)")
+        try check(grokLink.map { $0.absoluteString.count <= 2048 && $0.scheme == "grokbot" && $0.path == "/v1/prompt" } == true,
+                  "Grok Bot: grokbot://app/v1/prompt link (\(grokLink?.absoluteString.count ?? 0) characters)")
+        let grokText = grokLink.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "text" }?.value }
+        try check(grokText == grokPrompt && grokLink?.query?.contains("&") == false, "Grok Bot: the request survives the link, & ? = # + % included")
+        try check(WebAgent.xai.appLink(prompt: "x") == nil, "only Grok Bot opens an app")
         let all = Integration.Content(notes: true, actionItems: true, transcript: true, myNotes: true)
 
         // Action items, from the notes' headings.
@@ -369,6 +402,181 @@ enum SelfTest {
     /// The MCP server as agents use it: this binary started with --mcp on a
     /// throwaway meetings folder, spoken to over stdin/stdout, in both the
     /// older (initialize) and stateless (2026-07-28) protocol.
+    /// The relay end to end: this app connected to a running relay (a local
+    /// `wrangler dev` of minutes-relay), agents asking over HTTP, on
+    /// throwaway meetings.
+    static func relayTest(_ base: URL) async throws {
+        func check(_ ok: Bool, _ what: String) throws {
+            out((ok ? "ok    " : "FAIL  ") + what)
+            if !ok { throw IntegrationRunner.Failure(what) }
+        }
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("minutes-relay-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let meetings = root.appendingPathComponent("Meetings")
+        try FileManager.default.createDirectory(at: meetings, withIntermediateDirectories: true)
+        var meeting = MeetingPayload.sample
+        meeting.id = UUID()
+        meeting.title = "Roadmap with Grok"
+        meeting.createdAt = Date().addingTimeInterval(-3600)
+        let folder = meetings.appendingPathComponent(meeting.id.uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(meeting).write(to: folder.appendingPathComponent("meeting.json"))
+
+        let identity = RelayIdentity.random(base: base)
+        let relay = await AgentRelay(test: .init(identity: identity, environment: ["MINUTES_MCP_TEST": root.path]))
+        func waitFor(_ what: String, seconds: Double = 15, _ condition: @MainActor () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(seconds)
+            while !(await condition()) {
+                guard Date() < deadline else { throw IntegrationRunner.Failure("Timed out waiting for: \(what)") }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+
+        let session = URLSession(configuration: .ephemeral)
+        func post(_ body: Any, token: String?, raw: Data? = nil, method: String = "POST") async throws -> (status: Int, json: [String: Any], headers: [AnyHashable: Any]) {
+            var request = URLRequest(url: identity.address)
+            request.httpMethod = method
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+            if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+            if method == "POST" { request.httpBody = try raw ?? JSONSerialization.data(withJSONObject: body) }
+            let (data, response) = try await session.data(for: request)
+            let http = response as! HTTPURLResponse
+            let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            return (http.statusCode, json, http.allHeaderFields)
+        }
+        let modernMeta: [String: Any] = ["io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                         "io.modelcontextprotocol/clientInfo": ["name": "selftest-web", "version": "1"]]
+        func call(_ tool: String, _ args: [String: Any] = [:], id: Any = 1, token: String) async throws -> (status: Int, result: [String: Any], text: String) {
+            let reply = try await post(["jsonrpc": "2.0", "id": id, "method": "tools/call",
+                                        "params": ["name": tool, "arguments": args, "_meta": modernMeta]], token: token)
+            let result = reply.json["result"] as? [String: Any] ?? [:]
+            let text = ((result["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+            return (reply.status, result, text)
+        }
+
+        // Connect, add a connector.
+        await relay.start()
+        try await waitFor("connected") { relay.state == .connected }
+        try check(true, "the app connects to the relay")
+        let token = await relay.addConnector(named: "Grok Bot")
+        try await waitFor("tokens saved") { relay.tokensSaved }
+        try check(token.hasPrefix("mnt_") && token.count > 40, "a connector gets a token")
+
+        // Who gets in.
+        let anonymous = try await post(["jsonrpc": "2.0", "id": 1, "method": "ping"], token: nil)
+        try check(anonymous.status == 401 && (anonymous.headers["Www-Authenticate"] as? String ?? anonymous.headers["WWW-Authenticate"] as? String ?? "").contains("Bearer"),
+                  "no token: 401 with WWW-Authenticate (\(anonymous.status))")
+        let wrong = try await post(["jsonrpc": "2.0", "id": 1, "method": "ping"], token: "mnt_" + AgentRelay.randomSecret())
+        try check(wrong.status == 401, "a wrong token: 401")
+
+        // Both protocol eras through the relay.
+        let discover = try await post(["jsonrpc": "2.0", "id": "d1", "method": "server/discover", "params": ["_meta": modernMeta]], token: token)
+        try check(discover.status == 200 && discover.json["id"] as? String == "d1"
+                  && ((discover.json["result"] as? [String: Any])?["supportedVersions"] as? [String]) == MCPServer.modernVersions,
+                  "server/discover, with the agent's own id back")
+        let hello = try await post(["jsonrpc": "2.0", "id": 7, "method": "initialize",
+                                    "params": ["protocolVersion": "2025-06-18", "capabilities": [:], "clientInfo": ["name": "legacy-web"]]], token: token)
+        try check((hello.json["result"] as? [String: Any])?["protocolVersion"] as? String == "2025-06-18", "initialize (older clients)")
+        let note = try await post(["jsonrpc": "2.0", "method": "notifications/initialized"], token: token)
+        try check(note.status == 202, "a notification: 202 (\(note.status))")
+
+        let list = try await call("list_meetings", token: token)
+        let titles = (list.result["structuredContent"] as? [String: Any])?["meetings"] as? [[String: Any]] ?? []
+        try check(list.status == 200 && titles.first?["title"] as? String == "Roadmap with Grok", "list_meetings through the relay")
+        let full = try await call("get_meeting", ["id": meeting.id.uuidString], token: token)
+        try check(full.text.contains("# Roadmap with Grok") && full.text.contains(MeetingPayload.notice), "get_meeting, with the notice")
+
+        // Several at once, each answered with its own id.
+        let ids = Array(1...6)
+        let answers = try await withThrowingTaskGroup(of: (Int, Int).self) { group in
+            for id in ids {
+                group.addTask {
+                    let r = try await post(["jsonrpc": "2.0", "id": id, "method": "ping", "params": ["_meta": modernMeta]], token: token)
+                    return (id, (r.json["id"] as? NSNumber)?.intValue ?? -1)
+                }
+            }
+            var all: [(Int, Int)] = []
+            for try await pair in group { all.append(pair) }
+            return all
+        }
+        try check(answers.count == ids.count && answers.allSatisfy { $0.0 == $0.1 }, "6 requests at once, each gets its own answer")
+
+        // Not MCP over GET, nothing too large, no batches.
+        let get = try await post([:], token: token, method: "GET")
+        try check(get.status == 405, "GET: 405")
+        // Refused before it's read: a 413, or the connection closed mid-upload.
+        let hugeStatus = (try? await post([:], token: token, raw: Data(count: (1 << 20) + 10)))?.status
+        try check(hugeStatus == nil || hugeStatus == 413, "a request over 1 MiB is refused (\(hugeStatus.map(String.init) ?? "connection closed"))")
+        let batch = try await post([["jsonrpc": "2.0", "id": 1, "method": "ping"]], token: token)
+        try check((batch.json["error"] as? [String: Any])?["code"] as? Int == -32600, "a batch is refused")
+
+        // The access log names the connector, not what the agent calls itself.
+        let ledger = AgentLedger.load(AgentPaths(meetings: meetings, data: root))
+        try check(ledger?.clients["Grok Bot"] != nil && ledger?.clients["selftest-web"] == nil,
+                  "the access log has the connector's name: \(ledger?.clients.keys.sorted() ?? [])")
+
+        // Someone else can't take the address.
+        var thief = URLRequest(url: identity.socketURL)
+        thief.setValue("Bearer \(AgentRelay.randomSecret())", forHTTPHeaderField: "Authorization")
+        let stolen = session.webSocketTask(with: thief)
+        stolen.resume()
+        let refused: Bool
+        do {
+            _ = try await stolen.receive()
+            refused = false
+        } catch {
+            refused = (stolen.response as? HTTPURLResponse)?.statusCode == 401
+        }
+        try check(refused, "another Mac's secret can't connect to the address")
+        try check(await relay.state == .connected, "and this Mac stays connected")
+
+        // While the Mac is away.
+        await relay.stop()
+        try await Task.sleep(for: .milliseconds(500))
+        let away = try await call("list_meetings", token: token)
+        try check(away.status == 200 && away.result["isError"] as? Bool == true && away.text.contains("isn't reachable"),
+                  "Mac away: the tool call says so (\(away.text.prefix(60)))")
+        let awayDiscover = try await post(["jsonrpc": "2.0", "id": 2, "method": "server/discover"], token: token)
+        try check((awayDiscover.json["error"] as? [String: Any])?["message"] as? String != nil, "Mac away: other requests get an error")
+        let awayWrong = try await post(["jsonrpc": "2.0", "id": 1, "method": "ping"], token: "mnt_nope")
+        try check(awayWrong.status == 401, "Mac away: a wrong token is still turned away")
+
+        // Back, then a connector removed.
+        await relay.start()
+        try await waitFor("connected again") { relay.state == .connected }
+        let back = try await call("list_meetings", token: token)
+        try check(back.result["isError"] as? Bool != true, "reconnected")
+        let second = await relay.addConnector(named: "Grok Bot")
+        try check(await relay.connectors.last?.name == "Grok Bot 2", "a second connector with the same name is numbered")
+        let first = await relay.connectors.first!.id
+        await relay.removeConnector(first)
+        try await waitFor("tokens saved after removing") { relay.tokensSaved }
+        let removed = try await post(["jsonrpc": "2.0", "id": 1, "method": "ping"], token: token)
+        try check(removed.status == 401, "a removed connector's token stops working")
+        let still = try await post(["jsonrpc": "2.0", "id": 1, "method": "ping", "params": ["_meta": modernMeta]], token: second)
+        try check(still.status == 200, "the other connector keeps working")
+
+        // A new address: the old one is forgotten by the relay.
+        let oldAddress = identity.address
+        await relay.newAddress()
+        try await waitFor("connected at the new address") { relay.state == .connected }
+        let newAddress = await relay.address
+        let leftOver = await relay.connectors
+        try check(newAddress != oldAddress && leftOver.isEmpty, "a new address, without connectors")
+        var reclaim = URLRequest(url: identity.socketURL)
+        reclaim.setValue("Bearer \(AgentRelay.randomSecret())", forHTTPHeaderField: "Authorization")
+        let reclaimed = session.webSocketTask(with: reclaim)
+        reclaimed.resume()
+        reclaimed.sendPing { _ in }
+        try await Task.sleep(for: .milliseconds(500))
+        try check((reclaimed.response as? HTTPURLResponse)?.statusCode == 101, "the old address was given up")
+        reclaimed.cancel(with: .normalClosure, reason: nil)
+        await relay.stop()
+    }
+
     static func mcpTest() async throws {
         func check(_ ok: Bool, _ what: String) throws {
             out((ok ? "ok    " : "FAIL  ") + what)
@@ -639,7 +847,126 @@ enum SelfTest {
         try Data("{ not json".utf8).write(to: config)
         try check((try? AgentSetup.connect(.claudeDesktop, file: config)) == nil
                   && String(decoding: try Data(contentsOf: config), as: UTF8.self) == "{ not json", "a config it can't read is left alone")
+
+        // ChatGPT / Codex TOML config: preserves comments & other tables.
+        let toml = root.appendingPathComponent("config.toml")
+        let originalTOML = """
+        # User settings
+        model = "gpt-5"
+
+        [mcp_servers.other]
+        command = "/bin/echo"
+        args = ["hi"]
+        """
+        try Data(originalTOML.utf8).write(to: toml)
+        try AgentSetup.connect(.chatGPT, file: toml)
+        try check(AgentSetup.isConnected(.chatGPT, file: toml), "chatGPT TOML: Minutes is connected")
+        let tomlText = String(decoding: try Data(contentsOf: toml), as: UTF8.self)
+        try check(tomlText.contains("# User settings") && tomlText.contains("[mcp_servers.other]") && tomlText.contains("[mcp_servers.\(AgentSetup.serverName)]"),
+                  "chatGPT TOML: keeps existing settings and comments")
+        try check(FileManager.default.fileExists(atPath: toml.path + ".before-minutes"), "chatGPT TOML: keeps .before-minutes backup")
+        // Reconnecting replaces cleanly without duplicating the table.
+        try AgentSetup.connect(.chatGPT, file: toml)
+        let reconnectedTOML = String(decoding: try Data(contentsOf: toml), as: UTF8.self)
+        try check(reconnectedTOML.components(separatedBy: "[mcp_servers.\(AgentSetup.serverName)]").count == 2, "chatGPT TOML: reconnect does not duplicate")
+        try AgentSetup.disconnect(.chatGPT, file: toml)
+        let afterTOML = String(decoding: try Data(contentsOf: toml), as: UTF8.self)
+        try check(!AgentSetup.isConnected(.chatGPT, file: toml) && afterTOML.contains("[mcp_servers.other]") && afterTOML.contains("# User settings"),
+                  "chatGPT TOML: disconnect removes only Minutes")
+
+        // Muse Code JSON config: keeps schema_version & sets type=stdio.
+        let museCfg = root.appendingPathComponent("muse-settings.json")
+        try AgentSetup.connect(.museCode, file: museCfg)
+        try check(AgentSetup.isConnected(.museCode, file: museCfg), "museCode JSON: Minutes is connected")
+        let museWritten = try JSONSerialization.jsonObject(with: Data(contentsOf: museCfg)) as? [String: Any] ?? [:]
+        let museEntry = (museWritten["mcpServers"] as? [String: Any])?[AgentSetup.serverName] as? [String: Any]
+        try check(museWritten["schema_version"] as? Int == 1 && museEntry?["type"] as? String == "stdio",
+                  "museCode JSON: has schema_version=1 and type=stdio")
+        try AgentSetup.disconnect(.museCode, file: museCfg)
+        try check(!AgentSetup.isConnected(.museCode, file: museCfg), "museCode JSON: disconnect removes Minutes")
         out("claude code: " + AgentSetup.snippet(.claudeCode))
+    }
+
+    @MainActor static func settingsRender(_ dir: String) async throws {
+        guard let app = AppModel.shared else { throw LLMError.notConfigured("No app model") }
+        let folder = URL(fileURLWithPath: dir, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let suite = "com.devenio.Minutes.settings-test.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw LLMError.notConfigured("Couldn't create temporary settings")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        func sidebar(in view: NSView) -> NSTableView? {
+            if let table = view as? NSTableView { return table }
+            for child in view.subviews {
+                if let table = sidebar(in: child) { return table }
+            }
+            return nil
+        }
+
+        func click(_ row: Int, in table: NSTableView, window: NSWindow) throws {
+            let bounds = table.rect(ofRow: row)
+            let point = table.convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                    timestamp: ProcessInfo.processInfo.systemUptime,
+                                                    windowNumber: window.windowNumber, context: nil,
+                                                    eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) else {
+                    throw LLMError.notConfigured("Couldn't click Settings row \(row)")
+                }
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
+
+        let pages = SettingsPage.allCases
+        defaults.set(SettingsPage.integrations.rawValue, forKey: SettingsView.tabKey)
+        for dark in [false, true] {
+            let size = CGSize(width: 900, height: 680)
+            let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -6000, y: -6000), size: size),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let host = NSHostingView(rootView: SettingsView()
+                .defaultAppStorage(defaults)
+                .environment(app)
+                .background(Color(nsColor: .windowBackgroundColor)))
+            host.frame = NSRect(origin: .zero, size: size)
+            window.contentView = host
+            window.makeKeyAndOrderFront(nil)
+            defer { window.orderOut(nil) }
+            try await Task.sleep(for: .milliseconds(1200))
+            guard let table = sidebar(in: host) else {
+                throw LLMError.notConfigured("Missing Settings sidebar")
+            }
+            let rows = (0..<table.numberOfRows).filter { row in
+                table.rowView(atRow: row, makeIfNecessary: true)?.isGroupRowStyle == false
+            }
+            guard rows.count == pages.count else {
+                throw LLMError.notConfigured("Found \(rows.count) Settings pages, expected \(pages.count)")
+            }
+            guard table.selectedRow == rows.last, window.title == SettingsPage.integrations.title else {
+                throw LLMError.notConfigured("Settings didn't open with Send to selected")
+            }
+            for (row, page) in zip(rows, pages) {
+                try click(row, in: table, window: window)
+                try await Task.sleep(for: .milliseconds(500))
+                let selected = defaults.string(forKey: SettingsView.tabKey)
+                guard table.selectedRow == row, selected == page.rawValue, window.title == page.title else {
+                    throw LLMError.notConfigured("Clicked \(page.title) but got row \(table.selectedRow), page \(selected ?? "none"), title \(window.title)")
+                }
+                let name = "settings-\(page.rawValue)\(dark ? "-dark" : "").png"
+                guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+                    throw LLMError.notConfigured("Couldn't draw \(name)")
+                }
+                host.cacheDisplay(in: host.bounds, to: rep)
+                guard let png = rep.representation(using: .png, properties: [:]) else {
+                    throw LLMError.notConfigured("Couldn't draw \(name)")
+                }
+                try png.write(to: folder.appendingPathComponent(name))
+                out("wrote \(name)")
+            }
+        }
     }
 
     /// Settings › Integrations and the Send sheet, light and dark, with
@@ -686,10 +1013,50 @@ enum SelfTest {
             out("wrote \(name)")
         }
 
+        let address = "https://minutes-relay.mike-fad.workers.dev/u/abcdefghijklmnopqrstuvwxyz/mcp"
+        let sampleLedger = AgentLedger(
+            clients: [
+                "claude-ai": AgentLedger.Client(name: "claude-ai", firstSeen: Date().addingTimeInterval(-86400 * 3), lastSeen: Date().addingTimeInterval(-180), requests: 12),
+                "Grok Bot": AgentLedger.Client(name: "Grok Bot", firstSeen: Date().addingTimeInterval(-3600), lastSeen: Date().addingTimeInterval(-900), requests: 4),
+            ],
+            log: [
+                AgentLedger.Entry(date: Date().addingTimeInterval(-900), client: "Grok Bot", tool: "list_meetings", detail: "since=7d", meetings: ["1", "2", "3"]),
+                AgentLedger.Entry(date: Date().addingTimeInterval(-180), client: "claude-ai", tool: "search", detail: "q=\"pricing\"", meetings: ["1"]),
+            ]
+        )
+        let sampleAgentsState = AgentsSettingsView.PreviewState(
+            access: true,
+            transcripts: true,
+            connectedLocal: [.claudeDesktop],
+            installedLocal: [.claudeDesktop, .chatGPT, .cursor, .claudeCode],
+            installedWebApps: [.grokBot, .muse],
+            relayOn: true,
+            relayState: .connected,
+            relayAddress: URL(string: address),
+            relayConnectors: [RelayConnector(name: "Grok Bot", hash: "0000", created: Date().addingTimeInterval(-3600))],
+            ledger: sampleLedger
+        )
+
         for dark in [false, true] {
             let suffix = dark ? "-dark" : ""
             try await draw(IntegrationsSettingsView(), size: CGSize(width: 760, height: 900), dark: dark, "integrations-settings\(suffix).png")
-            try await draw(AgentsSettingsView(), size: CGSize(width: 760, height: 760), dark: dark, "agents-settings\(suffix).png")
+            try await draw(AgentsSettingsView(preview: AgentsSettingsView.PreviewState(access: false)),
+                           size: CGSize(width: 760, height: 320), dark: dark, "agents-settings-off\(suffix).png")
+            try await draw(AgentsSettingsView(preview: sampleAgentsState),
+                           size: CGSize(width: 760, height: 780), dark: dark, "agents-settings\(suffix).png")
+            try await draw(ConnectAgentSheet(previewCustomRemote: false),
+                           size: CGSize(width: 540, height: 640), dark: dark, "add-agent\(suffix).png")
+            try await draw(ConnectAgentSheet(previewCustomRemote: true),
+                           size: CGSize(width: 540, height: 270), dark: dark, "add-agent-custom\(suffix).png")
+            for agent in [WebAgent.grokBot, .muse, .claudeDuet, .grokWeb, .xai] {
+                let h: CGFloat = agent.prefersDirectFields ? 480 : (agent == .muse ? 420 : 340)
+                try await draw(ConnectAgentSheet(preview: (agent, address, "mnt_" + String(repeating: "x", count: 43))),
+                               size: CGSize(width: 540, height: h), dark: dark, "add-agent-\(agent.rawValue)\(suffix).png")
+            }
+            try await draw(MuseSetupOverlayCard(copyRequest: { true }, copyKey: { true }, dismiss: {}),
+                           size: MuseSetupOverlay.size, dark: dark, "muse-setup-overlay\(suffix).png")
+            try await draw(AgentActivitySheet(entries: Array(sampleLedger.log.reversed()), onClear: {}),
+                           size: CGSize(width: 540, height: 420), dark: dark, "agents-activity\(suffix).png")
             try await draw(SendMeetingSheet(meetingID: UUID(), integrationID: claude.id, previewMeeting: MeetingPayload.sample),
                            size: CGSize(width: 520, height: 420), dark: dark, "send-sheet\(suffix).png")
         }
@@ -1423,6 +1790,100 @@ enum SelfTest {
         guard stayOK else { throw LLMError.notConfigured("Switching without moving went wrong") }
     }
 
+    @MainActor
+    static func deleteMeetingTest() async throws {
+        let files = FileManager.default
+        let fixture = files.temporaryDirectory.appendingPathComponent("minutes-delete-\(UUID().uuidString)", isDirectory: true)
+        let root = fixture.appendingPathComponent("Meetings", isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: fixture) }
+
+        let cloudRoot = fixture.appendingPathComponent("Library/CloudStorage/Synced/Meetings", isDirectory: true)
+        let localRoot = fixture.appendingPathComponent("Library/CloudStorageBackup/Meetings", isDirectory: true)
+        guard MeetingStore.isInCloudStorage(cloudRoot, home: fixture),
+              !MeetingStore.isInCloudStorage(localRoot, home: fixture) else {
+            throw LLMError.notConfigured("Couldn't distinguish cloud storage from a regular folder")
+        }
+
+        let originalStore = MeetingStore(rootURL: root)
+        let meeting = originalStore.create(title: "Meeting to delete")
+        let originalFolder = originalStore.folder(for: meeting.id)
+        let renamedFolder = root.appendingPathComponent("Renamed meeting \(UUID().uuidString)", isDirectory: true)
+        let audio = Data("synthetic audio".utf8)
+        try audio.write(to: originalFolder.appendingPathComponent("me-test.caf"))
+        try files.moveItem(at: originalFolder, to: renamedFolder)
+
+        let store = MeetingStore(rootURL: root)
+        store.selectedID = meeting.id
+        store.saveNow(meeting.id)
+        store.mutate(meeting.id) { $0.notes = "A pending edit" }
+        guard case .trash(let trashed?) = try store.delete(meeting.id) else {
+            throw LLMError.notConfigured("The renamed meeting wasn't moved to Trash")
+        }
+        defer { try? files.removeItem(at: trashed) }
+        guard store[meeting.id] == nil, store.selectedID == nil,
+              try Data(contentsOf: trashed.appendingPathComponent("me-test.caf")) == audio,
+              files.fileExists(atPath: trashed.appendingPathComponent("meeting.json").path) else {
+            throw LLMError.notConfigured("Trashing the meeting didn't preserve its files or clear the selection")
+        }
+        originalStore.saveAll()
+        try await Task.sleep(for: .seconds(2.1))
+        guard !files.fileExists(atPath: renamedFolder.path), !files.fileExists(atPath: originalFolder.path),
+              MeetingStore(rootURL: root)[meeting.id] == nil else {
+            throw LLMError.notConfigured("The deleted meeting returned after pending saves or reload")
+        }
+        out("Renamed meeting and its audio moved to Trash and stayed gone after reload")
+
+        let missing = store.create(title: "Already removed")
+        try files.removeItem(at: store.folder(for: missing.id))
+        guard try store.delete(missing.id) == nil, store[missing.id] == nil else {
+            throw LLMError.notConfigured("An already-removed meeting stayed in the list")
+        }
+
+        let unavailable = store.create(title: "On unavailable storage")
+        let movedRoot = fixture.appendingPathComponent("Unavailable", isDirectory: true)
+        try files.moveItem(at: root, to: movedRoot)
+        do {
+            try store.delete(unavailable.id)
+            throw LLMError.notConfigured("Deletion succeeded while the meetings folder was unavailable")
+        } catch MeetingStore.DeletionError.unavailable {
+            guard store[unavailable.id] != nil, store.selectedID == unavailable.id else {
+                throw LLMError.notConfigured("A failed deletion removed the selected meeting")
+            }
+        }
+        try files.moveItem(at: movedRoot, to: root)
+        guard case .trash(let retried?) = try store.delete(unavailable.id), store[unavailable.id] == nil else {
+            throw LLMError.notConfigured("Couldn't retry deletion after the meetings folder returned")
+        }
+        defer { try? files.removeItem(at: retried) }
+        out("Unavailable folder kept the meeting selected and deletion succeeded after reconnecting")
+
+        let recoverable = store.create(title: "On storage without Trash")
+        let source = store.folder(for: recoverable.id)
+        try audio.write(to: source.appendingPathComponent("me-test.caf"))
+        let recoveryFolder = root.appendingPathComponent("Recently Deleted", isDirectory: true)
+        let occupied = recoveryFolder.appendingPathComponent(source.lastPathComponent, isDirectory: true)
+        try files.createDirectory(at: occupied, withIntermediateDirectories: true)
+        let earlierCopy = occupied.appendingPathComponent("keep.txt")
+        try Data("previous deletion".utf8).write(to: earlierCopy)
+
+        guard case .recentlyDeleted(let recovered) = try store.delete(recoverable.id, trash: { _ in
+            throw CocoaError(.fileReadUnknown)
+        }) else {
+            throw LLMError.notConfigured("Couldn't move the meeting to Recently Deleted")
+        }
+        guard recovered != occupied, files.fileExists(atPath: earlierCopy.path),
+              try Data(contentsOf: recovered.appendingPathComponent("me-test.caf")) == audio,
+              !files.fileExists(atPath: source.path), MeetingStore(rootURL: root)[recoverable.id] == nil else {
+            throw LLMError.notConfigured("Fallback replaced a previous copy, lost audio, or left a meeting in the list")
+        }
+        try files.moveItem(at: recovered, to: source)
+        guard MeetingStore(rootURL: root)[recoverable.id]?.title == recoverable.title else {
+            throw LLMError.notConfigured("The meeting couldn't be restored from Recently Deleted")
+        }
+        out("Unavailable Trash fell back to Recently Deleted and the meeting was recoverable")
+    }
+
     static func dictationTextTest() async throws {
         let cases: [(String, String)] = [
             ("So um I think we should uh move it to Thursday.", "So I think we should move it to Thursday."),
@@ -1723,6 +2184,31 @@ enum SelfTest {
         sleepy.step(now: origin + 3601, apps: [:], lastWords: nil, quietMinutes: 5)
         sleepy.step(now: origin + 3630, apps: [:], lastWords: nil, quietMinutes: 5)
         check("time asleep doesn't make a blip a call", sleepy.reason == nil)
+
+        let empty = Meeting(duration: 40)
+        let cleanupOff = AutomaticRecordingFilter(minimumSeconds: 0, discardWithoutSpeech: false)
+        check("automatic recording cleanup is opt-in",
+              cleanupOff.discardReason(for: empty, automaticallyStarted: true) == nil)
+        let noSpeech = AutomaticRecordingFilter(minimumSeconds: 0, discardWithoutSpeech: true)
+        check("an empty automatic recording is discarded",
+              noSpeech.discardReason(for: empty, automaticallyStarted: true) == .noTranscript)
+        check("an empty recording the user started is kept",
+              noSpeech.discardReason(for: empty, automaticallyStarted: false) == nil)
+        var withSpeech = empty
+        withSpeech.transcript = [TranscriptSegment(speaker: .them, start: 5, end: 7, text: "明日は九時です。")]
+        check("speech in any language counts",
+              noSpeech.discardReason(for: withSpeech, automaticallyStarted: true) == nil)
+        let short = AutomaticRecordingFilter(minimumSeconds: 45, discardWithoutSpeech: false)
+        check("an automatic recording below the minimum is discarded even with speech",
+              short.discardReason(for: withSpeech, automaticallyStarted: true) == .tooShort)
+        withSpeech.duration = 45
+        check("an automatic recording at the minimum is kept",
+              short.discardReason(for: withSpeech, automaticallyStarted: true) == nil)
+        var withNotes = empty
+        withNotes.notes = "Send the invoice on Friday."
+        check("automatic recordings with personal notes are kept by both rules",
+              short.discardReason(for: withNotes, automaticallyStarted: true) == nil
+                && noSpeech.discardReason(for: withNotes, automaticallyStarted: true) == nil)
 
         #if DEBUG
         if let path {

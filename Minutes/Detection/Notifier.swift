@@ -174,11 +174,11 @@ final class MeetingEndPanel {
 
 /// A panel whose buttons work on the first click, without making Minutes
 /// the active app.
-private final class ClickablePanel: NSPanel {
+final class ClickablePanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
 
-private final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 

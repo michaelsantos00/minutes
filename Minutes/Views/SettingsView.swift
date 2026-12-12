@@ -3,44 +3,133 @@ import AppKit
 import Speech
 
 struct SettingsView: View {
-    /// The open tab; set before opening Settings to show one (e.g. "integrations").
+    /// The open page; set before opening Settings to show one (e.g. "integrations").
     static let tabKey = "settingsTab"
-    @AppStorage(SettingsView.tabKey) private var tab = "general"
+    @AppStorage(SettingsView.tabKey) private var tab = SettingsPage.general.rawValue
+
+    private var page: SettingsPage {
+        SettingsPage(rawValue: tab) ?? .general
+    }
+
+    private var selection: Binding<SettingsPage?> {
+        Binding(get: { page }, set: { if let page = $0 { tab = page.rawValue } })
+    }
+
+    private var groups: [(title: String, pages: [SettingsPage])] {
+        [
+            ("App", [.general, .recording, .dictation, .storage]),
+            ("Meetings", [.detection, .calendars, .people]),
+            ("Intelligence", [.ai, .models]),
+            ("Connections", [.agents, .integrations]),
+        ]
+    }
 
     var body: some View {
-        TabView(selection: $tab) {
-            GeneralSettingsView()
-                .tabItem { Label("General", systemImage: "gearshape") }
-                .tag("general")
-            AISettingsView()
-                .tabItem { Label("AI", systemImage: "sparkles") }
-                .tag("ai")
-            ModelsSettingsView()
-                .tabItem { Label("Models", systemImage: "square.and.arrow.down") }
-                .tag("models")
-            PeopleSettingsView()
-                .tabItem { Label("People", systemImage: "person.2") }
-                .tag("people")
-            DictationSettingsView()
-                .tabItem { Label("Dictation", systemImage: "mic") }
-                .tag("dictation")
-            CalendarSettingsView()
-                .tabItem { Label("Calendars", systemImage: "calendar") }
-                .tag("calendars")
-            CallDetectionSettingsView()
-                .tabItem { Label("Call Detection", systemImage: "phone.badge.waveform") }
-                .tag("detection")
-            IntegrationsSettingsView()
-                .tabItem { Label("Integrations", systemImage: "arrow.up.forward.app") }
-                .tag("integrations")
+        NavigationSplitView {
+            List(selection: selection) {
+                ForEach(groups, id: \.title) { group in
+                    Section(group.title) {
+                        ForEach(group.pages) { page in
+                            Label(page.title, systemImage: page.symbol)
+                                .lineLimit(1)
+                                .tag(page)
+                        }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .frame(minWidth: 230, idealWidth: 240)
+            .navigationSplitViewColumnWidth(min: 230, ideal: 240, max: 270)
+            .toolbar(removing: .sidebarToggle)
+        } detail: {
+            detail
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationTitle(page.title)
         }
-        .frame(width: 760, height: 640)
+        .navigationSplitViewStyle(.balanced)
+        .frame(width: 900, height: 680)
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        switch page {
+        case .general:
+            GeneralSettingsView()
+        case .recording:
+            GeneralSettingsView(pane: .recording)
+        case .dictation:
+            DictationSettingsView()
+        case .storage:
+            GeneralSettingsView(pane: .storage)
+        case .detection:
+            CallDetectionSettingsView()
+        case .calendars:
+            CalendarSettingsView()
+        case .people:
+            PeopleSettingsView()
+        case .ai:
+            AISettingsView()
+        case .models:
+            ModelsSettingsView()
+        case .agents:
+            AgentsSettingsView()
+        case .integrations:
+            SendSettingsView()
+        }
+    }
+}
+
+enum SettingsPage: String, CaseIterable, Identifiable {
+    case general, recording, dictation, storage
+    case detection, calendars, people
+    case ai, models
+    case agents
+    case integrations
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .recording: "Recording"
+        case .dictation: "Dictation"
+        case .storage: "Storage"
+        case .detection: "Call Detection"
+        case .calendars: "Calendars"
+        case .people: "People"
+        case .ai: "AI"
+        case .models: "Models"
+        case .agents: "AI Agents"
+        case .integrations: "Send to"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .general: "gearshape"
+        case .recording: "waveform"
+        case .dictation: "mic"
+        case .storage: "externaldrive"
+        case .detection: "phone.badge.waveform"
+        case .calendars: "calendar"
+        case .people: "person.2"
+        case .ai: "sparkles"
+        case .models: "square.and.arrow.down"
+        case .agents: "person.2.wave.2"
+        case .integrations: "arrow.up.forward.app"
+        }
     }
 }
 
 // MARK: - General
 
 struct GeneralSettingsView: View {
+    enum Pane {
+        case general, recording, storage
+    }
+
+    var pane: Pane = .general
+
     @Environment(AppModel.self) private var app
     @AppStorage(AppSettings.Key.userName) private var userName = NSFullUserName()
     @AppStorage(AppSettings.Key.locale) private var localeID = ""
@@ -63,108 +152,13 @@ struct GeneralSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
-                TextField("Your name", text: $userName)
-            } footer: {
-                Text("Used to attribute your lines and your action items in the notes.")
-            }
-            Section {
-                Toggle("Open Minutes at login", isOn: Binding(get: { openAtLogin }, set: setOpenAtLogin))
-                if loginNeedsApproval {
-                    HStack {
-                        Text("Allow Minutes in Login Items to finish turning this on.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Open Login Items…") { LoginItem.openSystemSettings() }
-                    }
-                }
-                if let loginMessage {
-                    Text(loginMessage).font(.caption).foregroundStyle(.orange)
-                }
-            } footer: {
-                Text("Minutes starts when you log in, so call detection and dictation are ready. You can also change this in System Settings › General › Login Items.")
-            }
-            Section("Recording") {
-                Picker("Transcribe with", selection: $speechEngine) {
-                    Text("Apple speech").tag(SpeechEngine.apple.setting)
-                    ForEach(ParakeetModel.allCases.filter { app.models.isInstalled($0) || speechEngine == $0.rawValue }) { model in
-                        Text(model.name).tag(model.rawValue)
-                    }
-                }
-                if speechEngine == SpeechEngine.apple.setting {
-                    Picker("Transcription language", selection: $localeID) {
-                        Text("System default").tag("")
-                        ForEach(app.models.languages) { language in
-                            Text(language.installed ? language.name : "\(language.name) (downloads on first use)")
-                                .tag(language.id)
-                        }
-                    }
-                } else {
-                    LabeledContent("Transcription language") {
-                        Text(ParakeetModel(rawValue: speechEngine)?.languages ?? "Set by the model")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Toggle(isOn: $separateSpeakers) {
-                    Text("Tell speakers apart")
-                    Text(app.models.speakerDownload.map { "Downloading the speaker model… \(Int($0 * 100))%" }
-                         ?? "After each call, labels the other people by voice — Speaker 1, Speaker 2. Click a name in the transcript to rename it.")
-                }
-                .onChange(of: separateSpeakers) { _, on in
-                    if on { app.models.downloadSpeakers() }
-                }
-                Toggle(isOn: $echo) {
-                    Text("Remove echo from your side")
-                    Text("When you're on speakers, your mic also hears the call. Minutes leaves those words out of \"Me\" without changing your microphone, so you sound the same on the call.")
-                }
-                Toggle(isOn: $keepAudio) {
-                    Text("Keep audio recordings")
-                    Text("Saves your mic and the call audio alongside each meeting.")
-                }
-            }
-            Section("Notes") {
-                Toggle("Write up notes automatically when a meeting ends", isOn: $autoEnhance)
-            }
-            Section {
-                LabeledContent("Meetings folder") {
-                    HStack(spacing: 8) {
-                        Text(displayPath(app.store.rootURL))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .foregroundStyle(.secondary)
-                            .help(app.store.rootURL.path)
-                        Button("Change…", action: chooseFolder)
-                            .disabled(app.recorder.isBusy || app.fileUpdate != nil)
-                    }
-                }
-                HStack {
-                    Button("Show in Finder") { NSWorkspace.shared.open(app.store.rootURL) }
-                    if !app.store.isDefaultFolder {
-                        Button("Use Minutes' Own Folder") { propose(MeetingStore.defaultRoot) }
-                            .disabled(app.recorder.isBusy || app.fileUpdate != nil)
-                    }
-                }
-                Picker("Save notes as", selection: $notesFormat) {
-                    ForEach(NotesFileFormat.allCases) { Text($0.title).tag($0.rawValue) }
-                }
-                .onChange(of: notesFormat) { app.rewriteMeetingFiles() }
-                Picker("Save transcript as", selection: $transcriptFormat) {
-                    ForEach(TranscriptFileFormat.allCases) { Text($0.title).tag($0.rawValue) }
-                }
-                .onChange(of: transcriptFormat) { app.rewriteMeetingFiles() }
-                if let status = app.fileUpdate {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(status).foregroundStyle(.secondary)
-                    }
-                }
-                if let problem = app.store.folderProblem ?? folderMessage {
-                    Text(problem).font(.caption).foregroundStyle(.orange)
-                }
-            } header: {
-                Text("Files")
-            } footer: {
-                Text("Each meeting has its own folder with meeting.json (what Minutes reads), any audio, and readable copies of the notes and transcript, named by date and title. The copies update whenever the meeting changes.")
+            switch pane {
+            case .general:
+                generalSections
+            case .recording:
+                recordingSections
+            case .storage:
+                storageSections
             }
         }
         .formStyle(.grouped)
@@ -185,9 +179,138 @@ struct GeneralSettingsView: View {
         }
         .task {
             refreshLoginItem()
+            guard pane == .recording else { return }
             app.models.refreshParakeet()
             app.models.refreshSpeakers()
             await app.models.refreshSpeech()
+        }
+    }
+
+    @ViewBuilder
+    private var generalSections: some View {
+        Section {
+            TextField("Your name", text: $userName)
+        } footer: {
+            Text("Used to attribute your lines and your action items in the notes.")
+        }
+        Section {
+            Toggle("Open Minutes at login", isOn: Binding(get: { openAtLogin }, set: setOpenAtLogin))
+            if loginNeedsApproval {
+                HStack {
+                    Text("Allow Minutes in Login Items to finish turning this on.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Open Login Items…") { LoginItem.openSystemSettings() }
+                }
+            }
+            if let loginMessage {
+                Text(loginMessage).font(.caption).foregroundStyle(.orange)
+            }
+        } footer: {
+            Text("Minutes starts when you log in, so call detection and dictation are ready. You can also change this in System Settings › General › Login Items.")
+        }
+    }
+
+    @ViewBuilder
+    private var recordingSections: some View {
+        Section {
+            Picker("Transcribe with", selection: $speechEngine) {
+                Text("Apple speech").tag(SpeechEngine.apple.setting)
+                ForEach(ParakeetModel.allCases.filter { app.models.isInstalled($0) || speechEngine == $0.rawValue }) { model in
+                    Text(model.name).tag(model.rawValue)
+                }
+            }
+            if speechEngine == SpeechEngine.apple.setting {
+                Picker("Transcription language", selection: $localeID) {
+                    Text("System default").tag("")
+                    ForEach(app.models.languages) { language in
+                        Text(language.installed ? language.name : "\(language.name) (downloads on first use)")
+                            .tag(language.id)
+                    }
+                }
+            } else {
+                LabeledContent("Transcription language") {
+                    Text(ParakeetModel(rawValue: speechEngine)?.languages ?? "Set by the model")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Transcription")
+        } footer: {
+            Text("Download more speech models and languages under Models.")
+        }
+        Section("Audio") {
+            Toggle(isOn: $separateSpeakers) {
+                Text("Tell speakers apart")
+                Text(app.models.speakerDownload.map { "Downloading the speaker model… \(Int($0 * 100))%" }
+                     ?? "After each call, labels the other people by voice — Speaker 1, Speaker 2. Click a name in the transcript to rename it.")
+            }
+            .onChange(of: separateSpeakers) { _, on in
+                if on { app.models.downloadSpeakers() }
+            }
+            Toggle(isOn: $echo) {
+                Text("Remove echo from your side")
+                Text("When you're on speakers, your mic also hears the call. Minutes leaves those words out of \"Me\" without changing your microphone, so you sound the same on the call.")
+            }
+            Toggle(isOn: $keepAudio) {
+                Text("Keep audio recordings")
+                Text("Saves your mic and the call audio alongside each meeting.")
+            }
+        }
+        Section("Notes") {
+            Toggle("Write up notes automatically when a meeting ends", isOn: $autoEnhance)
+        }
+        RecordingLifecycleSettings()
+    }
+
+    @ViewBuilder
+    private var storageSections: some View {
+        Section {
+            LabeledContent("Location") {
+                HStack(spacing: 8) {
+                    Text(displayPath(app.store.rootURL))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                        .help(app.store.rootURL.path)
+                    Button("Change…", action: chooseFolder)
+                        .disabled(app.recorder.isBusy || app.fileUpdate != nil)
+                }
+            }
+            HStack {
+                Button("Show in Finder") { NSWorkspace.shared.open(app.store.rootURL) }
+                if !app.store.isDefaultFolder {
+                    Button("Use Minutes' Own Folder") { propose(MeetingStore.defaultRoot) }
+                        .disabled(app.recorder.isBusy || app.fileUpdate != nil)
+                }
+            }
+            if let status = app.fileUpdate {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(status).foregroundStyle(.secondary)
+                }
+            }
+            if let problem = app.store.folderProblem ?? folderMessage {
+                Text(problem).font(.caption).foregroundStyle(.orange)
+            }
+        } header: {
+            Text("Meetings folder")
+        } footer: {
+            Text("Each meeting has its own folder here, with meeting.json and any audio. On cloud storage or when macOS Trash is unavailable, deleted meetings go to Recently Deleted here. To restore one, move its folder back and reopen Minutes.")
+        }
+        Section {
+            Picker("Save notes as", selection: $notesFormat) {
+                ForEach(NotesFileFormat.allCases) { Text($0.title).tag($0.rawValue) }
+            }
+            .onChange(of: notesFormat) { app.rewriteMeetingFiles() }
+            Picker("Save transcript as", selection: $transcriptFormat) {
+                ForEach(TranscriptFileFormat.allCases) { Text($0.title).tag($0.rawValue) }
+            }
+            .onChange(of: transcriptFormat) { app.rewriteMeetingFiles() }
+        } header: {
+            Text("Readable copies")
+        } footer: {
+            Text("Notes and transcript copies are named by date and title, and update whenever the meeting changes.")
         }
     }
 }
@@ -305,7 +428,7 @@ struct AISettingsView: View {
             case .mlx:
                 Section("Downloaded model") {
                     if app.models.mlxInstalled.isEmpty {
-                        Text("No models downloaded yet — get one in the Models tab.")
+                        Text("No models downloaded yet — get one under Models.")
                             .foregroundStyle(.secondary)
                     } else {
                         Picker("Model", selection: $mlxModel) {
@@ -333,8 +456,8 @@ struct AISettingsView: View {
                 Section("Ollama model") {
                     if app.models.localModels.isEmpty {
                         Text(app.models.ollamaRunning == false
-                             ? "Ollama isn't running. Open it, then download a model in the Models tab."
-                             : "No models downloaded yet — get one in the Models tab.")
+                             ? "Ollama isn't running. Open it, then download a model under Models."
+                             : "No models downloaded yet — get one under Models.")
                             .foregroundStyle(.secondary)
                     } else {
                         Picker("Model", selection: $ollamaModel) {
@@ -440,7 +563,7 @@ struct PeopleSettingsView: View {
                 .disabled(!separateSpeakers)
             } footer: {
                 if !separateSpeakers {
-                    Text("Turn on “Tell speakers apart” under General to use this.")
+                    Text("Turn on “Tell speakers apart” under Recording to use this.")
                 }
             }
             Section {
@@ -621,7 +744,7 @@ struct ModelsSettingsView: View {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
         } header: {
-            Text("Downloaded models")
+            Text("Notes — downloaded models")
         } footer: {
             HStack(spacing: 4) {
                 Text("Open models that run privately on your Mac. Nothing else to install.")
@@ -718,7 +841,7 @@ struct ModelsSettingsView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Apple speech")
-                    Text("Built into macOS. Many languages; pick yours under General.").font(.caption).foregroundStyle(.secondary)
+                    Text("Built into macOS. Many languages; pick yours under Recording.").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 useButton(active: speechEngine == SpeechEngine.apple.setting, enabled: true) {
@@ -778,7 +901,7 @@ struct ModelsSettingsView: View {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
         } header: {
-            Text("Transcription")
+            Text("Speech — transcription models")
         } footer: {
             Text("Parakeet models are open speech models from NVIDIA that run on your Mac's Neural Engine. They apply to new recordings and imported files. The speaker model (pyannote) works with either engine.")
         }
@@ -791,7 +914,7 @@ struct ModelsSettingsView: View {
             appleRow("Apple Intelligence (on-device)", status: AppleModels.onDeviceStatus(), tag: LLMClient.Provider.apple.rawValue)
             appleRow("Apple Private Cloud Compute", status: AppleModels.privateCloudStatus(), tag: LLMClient.Provider.applePCC.rawValue)
         } header: {
-            Text("Apple models")
+            Text("Notes — Apple models")
         } footer: {
             Text("Built into macOS, so there's nothing to download here. macOS keeps the on-device model up to date.")
         }
@@ -877,7 +1000,7 @@ struct ModelsSettingsView: View {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
         } header: {
-            Text("Ollama")
+            Text("Notes — Ollama")
         } footer: {
             HStack(spacing: 4) {
                 Text("If you already use Ollama, its models run privately on your Mac too.")
@@ -927,9 +1050,9 @@ struct ModelsSettingsView: View {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
         } header: {
-            Text("Apple speech languages")
+            Text("Speech — Apple languages")
         } footer: {
-            Text("Your language downloads automatically the first time you record; get others here, then pick one under General.")
+            Text("Your language downloads automatically the first time you record; get others here, then pick one under Recording.")
         }
     }
 

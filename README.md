@@ -67,7 +67,7 @@ Minutes asks for these permissions when it needs them:
 
 **What does it cost?** Nothing for personal and other noncommercial use. If you choose a paid cloud model, such as Claude with your own key, that provider bills you.
 
-**Where are my meetings kept?** In `~/Library/Application Support/Minutes/Meetings`, or any folder you choose in Settings › General. Each meeting is a folder with its notes and transcript as readable files.
+**Where are my meetings kept?** In `~/Library/Application Support/Minutes/Meetings`, or any folder you choose in Settings › Storage. Each meeting is a folder with its notes and transcript as readable files.
 
 **How do I update?** Download the new version and drag it into Applications, replacing the old one. Your meetings and settings stay. To hear about new versions, watch this repository's releases (Watch › Custom › Releases).
 

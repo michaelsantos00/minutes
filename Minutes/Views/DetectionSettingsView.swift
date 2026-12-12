@@ -7,8 +7,6 @@ import UserNotifications
 struct CallDetectionSettingsView: View {
     @Environment(AppModel.self) private var app
     @AppStorage(AppSettings.Key.callDetection) private var mode = "notify"
-    @AppStorage(AppSettings.Key.meetingEnd) private var meetingEnd = MeetingEndAction.ask
-    @AppStorage(AppSettings.Key.quietMinutes) private var quietMinutes = 5
     @State private var notificationStatus: UNAuthorizationStatus?
 
     var body: some View {
@@ -25,30 +23,7 @@ struct CallDetectionSettingsView: View {
                 }
                 notificationRow
             } footer: {
-                Text("Minutes only checks which apps are using your microphone and speakers. It doesn't listen to anything until a recording starts.")
-            }
-
-            Section {
-                Picker("When a meeting seems over", selection: $meetingEnd) {
-                    Text("Ask whether to stop").tag(MeetingEndAction.ask)
-                    Text("Stop after a \(Int(MeetingEndMonitor.countdown))-second countdown").tag(MeetingEndAction.stop)
-                    Text("Keep recording").tag(MeetingEndAction.off)
-                }
-                Picker(selection: $quietMinutes) {
-                    Text("2 minutes").tag(2)
-                    Text("5 minutes").tag(5)
-                    Text("10 minutes").tag(10)
-                    Text("15 minutes").tag(15)
-                    Text("Never").tag(0)
-                } label: {
-                    Text("Or after a silence of")
-                    Text("Only once someone has spoken, and not while a call app is still in the call.")
-                }
-                .disabled(meetingEnd == .off)
-            } header: {
-                Text("Ending a recording")
-            } footer: {
-                Text("A meeting seems over when the watched app its call is in stops using your microphone and speakers for \(Int(MeetingEndRules.callGrace)) seconds, or when no one has said anything for a while. A card in the top-right corner lets you stop or keep recording.")
+                Text("Minutes only checks which apps are using your microphone and speakers. It doesn't listen to anything until a recording starts. How recordings end is under Recording.")
             }
 
             Section {
@@ -93,6 +68,8 @@ struct CallDetectionSettingsView: View {
                     }
                 }
             }
+
+            AutomaticRecordingCleanupSettings()
 
             Section("Recent activity") {
                 if detector.log.isEmpty {
@@ -142,6 +119,63 @@ struct CallDetectionSettingsView: View {
             }
         default:
             EmptyView()
+        }
+    }
+}
+
+/// When a recording should stop. Kept with Recording rather than Call
+/// Detection because it also applies to recordings started by hand or from
+/// the menu bar.
+struct RecordingLifecycleSettings: View {
+    @AppStorage(AppSettings.Key.meetingEnd) private var meetingEnd = MeetingEndAction.ask
+    @AppStorage(AppSettings.Key.quietMinutes) private var quietMinutes = 5
+
+    var body: some View {
+        Section {
+            Picker("When a meeting seems over", selection: $meetingEnd) {
+                Text("Ask whether to stop").tag(MeetingEndAction.ask)
+                Text("Stop after a \(Int(MeetingEndMonitor.countdown))-second countdown").tag(MeetingEndAction.stop)
+                Text("Keep recording").tag(MeetingEndAction.off)
+            }
+            Picker(selection: $quietMinutes) {
+                Text("2 minutes").tag(2)
+                Text("5 minutes").tag(5)
+                Text("10 minutes").tag(10)
+                Text("15 minutes").tag(15)
+                Text("Never").tag(0)
+            } label: {
+                Text("Or after a silence of")
+                Text("Only once someone has spoken, and not while a call app is still in the call.")
+            }
+            .disabled(meetingEnd == .off)
+        } header: {
+            Text("When a meeting ends")
+        } footer: {
+            Text("A meeting seems over when the app its call is in stops using your microphone and speakers for \(Int(MeetingEndRules.callGrace)) seconds, or when no one has said anything for a while. A card in the top-right corner lets you stop or keep recording.")
+        }
+    }
+}
+
+/// Rules for the false starts Call Detection can create when an app opens the
+/// microphone for something that isn't a meeting.
+struct AutomaticRecordingCleanupSettings: View {
+    @AppStorage(AppSettings.Key.automaticRecordingMinimumSeconds) private var minimumSeconds = 0
+    @AppStorage(AppSettings.Key.discardAutomaticRecordingsWithoutSpeech) private var discardWithoutSpeech = false
+
+    var body: some View {
+        Section {
+            Toggle("Discard recordings without transcribed speech", isOn: $discardWithoutSpeech)
+            Picker("Discard recordings shorter than", selection: $minimumSeconds) {
+                Text("Off").tag(0)
+                ForEach([15, 30, 45, 60, 90, 120, 180, 300], id: \.self) { seconds in
+                    Text(Duration.seconds(seconds).formatted(.units(allowed: [.minutes, .seconds], width: .wide)))
+                        .tag(seconds)
+                }
+            }
+        } header: {
+            Text("Automatic recording cleanup")
+        } footer: {
+            Text("Applies to new recordings started automatically here. Recordings with your notes are kept. Recover discarded recordings from Trash or the Recently Deleted folder in your meetings folder. See Recent activity below.")
         }
     }
 }
