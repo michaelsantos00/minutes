@@ -296,6 +296,7 @@ struct NextEventCard: View {
 struct MenuBarView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         if app.recorder.isRecording, let id = app.recorder.meetingID {
@@ -325,20 +326,42 @@ struct MenuBarView: View {
                 Button("Copy Last Dictation") { DictationHistory.copy(last.text) }
             }
             Button("Dictation History…") {
+                DockIcon.shared.windowWillOpen()
                 openWindow(id: "dictation")
                 NSApp.activate()
             }
         }
         Divider()
         Button("Open Minutes") { show() }
-        SettingsLink { Text("Settings…") }
+        Button("Settings…") {
+            DockIcon.shared.windowWillOpen()
+            openSettings()
+            NSApp.activate()
+        }
+        .keyboardShortcut(",")
         Divider()
         Button("Quit Minutes") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
     }
 
     private func show() {
+        DockIcon.shared.windowWillOpen()
         openWindow(id: "main")
         NSApp.activate()
+    }
+}
+
+/// The menu bar icon. It's there from launch, so it also gives notifications
+/// and the menu bar a way to open the main window when that didn't open at
+/// launch (the main window sets the same when it appears).
+struct MenuBarLabel: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Image(systemName: app.recorder.isRecording ? "record.circle.fill" : "waveform")
+            .onAppear {
+                if app.openMainWindow == nil { app.openMainWindow = { openWindow(id: "main") } }
+            }
     }
 }

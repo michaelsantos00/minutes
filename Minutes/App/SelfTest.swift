@@ -14,6 +14,7 @@ import Network
 ///   Minutes --selftest-files meeting.json [--out dir]  (every notes/transcript format, rename cleanup, moving folders)
 ///   Minutes --selftest-delete-meeting            (Trash and reopen disposable meeting folders)
 ///   Minutes --selftest-app-copies               (other installed copies of Minutes; agents pointed at this one)
+///   Minutes --selftest-dock                     (when Minutes shows in the Dock, with real windows)
 ///   Minutes --selftest-popular                  (top 10 on Hugging Face)
 ///   Minutes --selftest-echo [them.wav me.wav] [--engine parakeet-ultra]  (echo removal; with two
 ///                                               recordings, a call on speakers where your mic hears them)
@@ -52,6 +53,8 @@ enum SelfTest {
             run { try await deleteMeetingTest() }
         } else if args.contains("--selftest-app-copies") {
             run { try await MainActor.run { try appCopiesTest() } }
+        } else if args.contains("--selftest-dock") {
+            run { try await dockTest() }
         } else if args.contains("--selftest-dictation-text") {
             run { try await dictationTextTest() }
         } else if let i = args.firstIndex(of: "--selftest-dictation"), i + 1 < args.count {
@@ -1885,6 +1888,54 @@ enum SelfTest {
             throw LLMError.notConfigured("The meeting couldn't be restored from Recently Deleted")
         }
         out("Unavailable Trash fell back to Recently Deleted and the meeting was recoverable")
+    }
+
+    /// When Minutes shows in the Dock: which windows count, each mode, and the
+    /// activation policy switching both ways in this process.
+    @MainActor
+    static func dockTest() async throws {
+        func check(_ ok: Bool, _ what: String) throws {
+            out("\(ok ? "ok  " : "FAIL") \(what)")
+            if !ok { throw LLMError.notConfigured(what) }
+        }
+        let frame = NSRect(x: 200, y: 200, width: 320, height: 200)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let panel = NSPanel(contentRect: frame, styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        let borderless = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        panel.orderFront(nil)
+        borderless.orderFront(nil)
+        let others = [panel, borderless]
+
+        try check(DockIcon.policy(.whileOpen, windows: others) == .accessory, "only a panel and a borderless window: menu bar only")
+        try check(DockIcon.policy(.always, windows: []) == .regular, "Always: Dock icon with no windows")
+        window.makeKeyAndOrderFront(nil)
+        try check(DockIcon.policy(.whileOpen, windows: others + [window]) == .regular, "a window open: Dock icon")
+        try check(DockIcon.policy(.never, windows: others + [window]) == .accessory, "Never: no Dock icon with a window open")
+
+        window.miniaturize(nil)
+        for _ in 0..<50 where !window.isMiniaturized { try await Task.sleep(for: .milliseconds(100)) }
+        if window.isMiniaturized {
+            try check(DockIcon.policy(.whileOpen, windows: [window]) == .regular, "a minimized window keeps the Dock icon")
+            // Closing before it's back would let the animation show it again.
+            window.deminiaturize(nil)
+            for _ in 0..<50 where window.isMiniaturized || !window.isVisible { try await Task.sleep(for: .milliseconds(100)) }
+        } else {
+            out("skip a minimized window (the window server didn't minimize it here)")
+        }
+        window.close()
+        try await Task.sleep(for: .milliseconds(100))
+        try check(DockIcon.policy(.whileOpen, windows: others + [window]) == .accessory, "window closed: menu bar only")
+        panel.close()
+        borderless.close()
+
+        let before = NSApp.activationPolicy()
+        NSApp.setActivationPolicy(.accessory)
+        let accessory = NSApp.activationPolicy()
+        NSApp.setActivationPolicy(.regular)
+        let regular = NSApp.activationPolicy()
+        NSApp.setActivationPolicy(before)
+        try check(accessory == .accessory && regular == .regular, "this process switches between menu bar only and the Dock")
     }
 
     /// Other installed copies (fixture bundles): which count, which is newer,

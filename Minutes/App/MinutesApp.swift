@@ -22,6 +22,10 @@ struct MinutesApp: App {
                 .frame(minWidth: 880, minHeight: 580)
         }
         .defaultSize(width: 1180, height: 760)
+        // Off: Minutes starts in the menu bar only (and doesn't bring back a
+        // window left open at quit).
+        .defaultLaunchBehavior(Self.openWindowAtLaunch ? .automatic : .suppressed)
+        .restorationBehavior(Self.openWindowAtLaunch ? .automatic : .disabled)
         .commands { AppCommands(app: app) }
 
         Settings {
@@ -50,8 +54,15 @@ struct MinutesApp: App {
             MenuBarView()
                 .environment(app)
         } label: {
-            Image(systemName: app.recorder.isRecording ? "record.circle.fill" : "waveform")
+            MenuBarLabel()
+                .environment(app)
         }
+    }
+
+    /// Self-tests always open it (they draw windows of their own).
+    private static var openWindowAtLaunch: Bool {
+        UserDefaults.standard.bool(forKey: AppSettings.Key.openWindowAtLaunch)
+            || CommandLine.arguments.contains(where: { $0.hasPrefix("--selftest") })
     }
 }
 
@@ -79,13 +90,28 @@ struct AppCommands: Commands {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var selfTest: Bool { CommandLine.arguments.contains(where: { $0.hasPrefix("--selftest") }) }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        guard !selfTest else { return }
+        DockIcon.shared.prepareForLaunch()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard !CommandLine.arguments.contains(where: { $0.hasPrefix("--selftest") }) else { return }
+        guard !selfTest else { return }
+        DockIcon.shared.start()
         // Once the window is up, so the question isn't hidden behind it.
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(1))
             AppCopies.checkAtLaunch()
         }
+    }
+
+    /// Opened again (Spotlight, Finder, Launchpad) while it runs in the menu
+    /// bar with no window: show the main window.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { AppModel.shared?.showWindow() }
+        return true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
