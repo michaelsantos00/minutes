@@ -58,6 +58,7 @@ if [ "$NOTARIZE" = 1 ] && [ -z "${NOTARY_PROFILE:-}" ] &&
    { [ -z "${NOTARY_KEY:-}" ] || [ -z "${NOTARY_KEY_ID:-}" ] || [ -z "${NOTARY_ISSUER:-}" ]; }; then
   fail "set NOTARY_PROFILE, or NOTARY_KEY, NOTARY_KEY_ID and NOTARY_ISSUER (or pass --no-notarize)"
 fi
+command -v "${DMGBUILD:-dmgbuild}" >/dev/null || fail "install dmgbuild 1.6.5 or set DMGBUILD"
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "warning: the working tree has uncommitted changes; a release should be built from a tagged commit." >&2
 fi
@@ -99,8 +100,7 @@ if [ "$NOTARIZE" = 1 ]; then
 fi
 
 # 4. The disk image: the app beside a link to Applications.
-ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname "Minutes" -srcfolder "$STAGE" -fs APFS -format ULFO -ov "$DMG" >/dev/null
+./scripts/package-dmg.sh "$STAGE/Minutes.app" "$DMG"
 rm -rf "$STAGE"
 codesign --sign "$IDENTITY" --timestamp "$DMG"
 
