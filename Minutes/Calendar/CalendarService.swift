@@ -363,6 +363,46 @@ enum CalendarNotes {
         notes?.contains(startMarker) ?? false
     }
 
+    /// The notes' summary section (without its heading); the notes up to
+    /// their second heading when there's no summary heading.
+    nonisolated static func summarySection(of markdown: String) -> String {
+        var kept: [String] = []
+        var inside: Int?
+        for line in markdown.components(separatedBy: "\n") {
+            let trimmed = line.trimmed
+            let hashes = trimmed.prefix { $0 == "#" }.count
+            if (1...6).contains(hashes), trimmed.dropFirst(hashes).first == " " {
+                if let level = inside {
+                    if hashes <= level { break }
+                    continue
+                }
+                let title = trimmed.dropFirst(hashes).lowercased()
+                if summaryWords.contains(where: { title.contains($0) }) { inside = hashes }
+                continue
+            }
+            if inside != nil { kept.append(line) }
+        }
+        if kept.contains(where: { !$0.trimmed.isEmpty }) { return kept.joined(separator: "\n").trimmed }
+        // No summary heading: the start of the notes.
+        var start: [String] = []
+        var seen = 0
+        for line in markdown.components(separatedBy: "\n") {
+            if line.trimmed.hasPrefix("#") {
+                seen += 1
+                if seen > 1 && start.contains(where: { !$0.trimmed.isEmpty }) { break }
+                continue
+            }
+            start.append(line)
+        }
+        return start.joined(separator: "\n").trimmed
+    }
+
+    /// Whether a heading names action items (next steps, follow-ups…).
+    nonisolated static func isActionHeading(_ title: String) -> Bool {
+        let lower = title.lowercased()
+        return actionWords.contains { lower.contains($0) }
+    }
+
     private static func heading(_ line: String) -> (Int, String)? {
         let line = line.trimmed
         let hashes = line.prefix { $0 == "#" }.count
@@ -371,9 +411,9 @@ enum CalendarNotes {
         return (hashes, title)
     }
 
-    private static let summaryWords = ["summary", "tl;dr", "overview", "zusammenfassung", "résumé", "resumen",
+    nonisolated private static let summaryWords = ["summary", "tl;dr", "overview", "zusammenfassung", "résumé", "resumen",
                                        "riepilogo", "samenvatting", "resumo", "要約", "概要", "总结", "摘要"]
-    private static let actionWords = ["action item", "actions", "action point", "next step", "follow-up", "follow up",
+    nonisolated private static let actionWords = ["action item", "actions", "action point", "next step", "follow-up", "follow up",
                                       "followup", "to-do", "todo", "to do", "aufgaben", "nächste schritte",
                                       "prochaines étapes", "próximos pasos", "azioni", "actiepunten",
                                       "アクション", "行动项", "待办"]

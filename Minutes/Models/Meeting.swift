@@ -63,6 +63,11 @@ struct Meeting: Codable, Identifiable, Hashable {
     /// Readable copies of the notes and transcript written beside meeting.json
     /// (see `MeetingFiles`), so they can be replaced when the title or format changes.
     var exportedFiles: [String] = []
+    /// Each time the meeting was sent to an integration (Settings › Integrations).
+    var sends: [SendRecord] = []
+    /// "Keep Private": never sent anywhere by itself ("Send after each
+    /// meeting" skips it), and hidden from AI agents (`Minutes --mcp`).
+    var keepPrivate = false
 
     var displayTitle: String {
         title.trimmed.isEmpty ? "Untitled meeting" : title
@@ -223,6 +228,8 @@ extension Meeting {
         audioFiles = try c.decodeIfPresent([String].self, forKey: .audioFiles) ?? defaults.audioFiles
         voices = try c.decodeIfPresent([Voice].self, forKey: .voices) ?? defaults.voices
         exportedFiles = try c.decodeIfPresent([String].self, forKey: .exportedFiles) ?? defaults.exportedFiles
+        sends = (try? c.decodeIfPresent([SendRecord].self, forKey: .sends)) ?? defaults.sends
+        keepPrivate = try c.decodeIfPresent(Bool.self, forKey: .keepPrivate) ?? defaults.keepPrivate
     }
 }
 
@@ -233,11 +240,12 @@ extension Meeting {
 enum DecoderCoverage {
     static func check() {
         let counts = [
-            ("Meeting", Mirror(reflecting: Meeting()).children.count, 15),
+            ("Meeting", Mirror(reflecting: Meeting()).children.count, 17),
             ("TranscriptSegment", Mirror(reflecting: TranscriptSegment(speaker: .me, start: 0, end: 0, text: "")).children.count, 6),
             ("ChatMessage", Mirror(reflecting: ChatMessage(role: .user, text: "")).children.count, 3),
             ("Voice", Mirror(reflecting: Voice(id: 1)).children.count, 4),
             ("Person", Mirror(reflecting: Person(name: "")).children.count, 4),
+            ("SendRecord", Mirror(reflecting: SendRecord(integrationID: UUID(), name: "")).children.count, 7),
         ]
         for (name, actual, decoded) in counts where actual != decoded {
             assertionFailure("\(name) has \(actual) stored properties but its init(from:) in Meeting.swift decodes \(decoded). Decode the new one there, then update the count.")

@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-@main
+/// Started from main.swift (unless the binary runs as an MCP server).
 struct MinutesApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var app: AppModel

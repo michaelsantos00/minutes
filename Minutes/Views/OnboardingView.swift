@@ -11,7 +11,7 @@ import UserNotifications
 @MainActor @Observable
 final class Onboarding {
     enum Step: Int, CaseIterable, Comparable {
-        case welcome, listen, transcribe, notes, speakers, calendar, extras, done
+        case welcome, listen, transcribe, notes, speakers, calendar, extras, agents, done
 
         static func < (a: Step, b: Step) -> Bool { a.rawValue < b.rawValue }
     }
@@ -246,6 +246,7 @@ struct OnboardingView: View {
         case .speakers: SpeakersPage()
         case .calendar: CalendarPage()
         case .extras: ExtrasPage()
+        case .agents: AgentsPage()
         case .done: DonePage()
         }
     }
@@ -318,6 +319,7 @@ private struct OnboardingStage: View {
         case .notes: return .write
         case .speakers, .calendar: return .point
         case .extras: return .wave
+        case .agents: return .think
         case .done: return .celebrate
         }
     }
@@ -354,6 +356,8 @@ private struct OnboardingStage: View {
             return "I can keep an eye on your calendar and your calls."
         case .extras:
             return "A few handy extras, if you like."
+        case .agents:
+            return "Your AI helpers can look things up in your meetings, if you let them."
         case .done:
             return "You're all set. Let's take some notes!"
         }
@@ -453,7 +457,10 @@ private struct BubbleShape: Shape {
 private struct StepProgress: View {
     let step: Onboarding.Step
 
-    private var lit: Int { step.rawValue }
+    /// The mark's seven bars, spread over the steps.
+    private var lit: Int {
+        Int((Double(step.rawValue) / Double(Onboarding.Step.allCases.count - 1) * Double(Brand.bars.count)).rounded())
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -468,14 +475,14 @@ private struct StepProgress: View {
             .frame(height: 30)
             .animation(.spring(response: 0.5, dampingFraction: 0.55), value: lit)
             if step != .welcome {
-                Text(step == .done ? "All done" : "Step \(lit) of \(Onboarding.Step.allCases.count - 2)")
+                Text(step == .done ? "All done" : "Step \(step.rawValue) of \(Onboarding.Step.allCases.count - 2)")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .contentTransition(.numericText())
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(step == .welcome ? "Welcome" : "Step \(lit) of \(Onboarding.Step.allCases.count - 2)")
+        .accessibilityLabel(step == .welcome ? "Welcome" : "Step \(step.rawValue) of \(Onboarding.Step.allCases.count - 2)")
     }
 }
 
@@ -1295,6 +1302,152 @@ private struct ExtrasPage: View {
     }
 }
 
+/// Lets AI apps read meetings: one switch, then one unified list of detected
+/// apps plus "More…" opening the unified `ConnectAgentSheet`.
+private struct AgentsPage: View {
+    private enum SheetTarget: Identifiable {
+        case catalog
+        case direct(ConnectableAgent)
+
+        var id: String {
+            switch self {
+            case .catalog: return "catalog"
+            case .direct(let agent): return agent.id
+            }
+        }
+    }
+
+    @Environment(Onboarding.self) private var guide
+    @Environment(AppModel.self) private var app
+    @AppStorage(AgentSettings.Key.access) private var access = false
+    @State private var connectedLocal: Set<AgentSetup.Client> = []
+    @State private var problem: String?
+    @State private var sheetTarget: SheetTarget?
+
+    private var on: Bool { guide.preview || access }
+
+    /// Detected flagship apps shown as quick-connect buttons (up to 4 so the
+    /// welcome guide stays uncluttered).
+    private var quickApps: [ConnectableAgent] {
+        if guide.preview {
+            return [.local(.claudeDesktop), .local(.chatGPT), .web(.grokBot), .local(.cursor)]
+        }
+        let candidates: [ConnectableAgent] = [
+            .local(.claudeDesktop), .local(.chatGPT), .web(.grokBot), .web(.muse), .local(.cursor),
+            .local(.claudeCode), .local(.museCode), .local(.vsCode), .local(.windsurf),
+        ]
+        let detected = candidates.filter { agent in
+            switch agent {
+            case .local(let client): return client.isInstalled
+            case .web(let web): return web.appInstalled
+            default: return false
+            }
+        }
+        return Array(detected.prefix(4))
+    }
+
+    private var connectedNames: [String] {
+        guard !guide.preview else { return [] }
+        let local = AgentSetup.Client.allCases
+            .filter { $0 != .other && connectedLocal.contains($0) }
+            .map(\.title)
+        return local + app.relay.connectors.map(\.name)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            PageTitle("Use your meetings with AI",
+                      "Ask Claude, ChatGPT, Grok Bot, Muse, Cursor and other AI apps about your meetings — like “what did we decide about pricing?” Read-only, and private meetings stay hidden.")
+            SetupRow(icon: "sparkle.magnifyingglass", title: "Let AI apps read your meetings",
+                     detail: "Off until you turn it on. Change it any time in Settings › AI Agents.",
+                     status: on ? .done : .off) {
+                Toggle("Let AI apps read your meetings", isOn: Binding(get: { on }, set: { if !guide.preview { access = $0 } }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+            if on {
+                SetupRow(icon: "puzzlepiece.extension", title: "Connect your apps",
+                         detail: connectDetail,
+                         status: problem != nil ? .problem : (connectedNames.isEmpty ? .todo : .done)) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(quickApps) { agent in
+                            let done = isConnected(agent)
+                            Button {
+                                connect(agent)
+                            } label: {
+                                Label(agent.title, systemImage: done ? "checkmark" : "plus")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .disabled(done)
+                        }
+                        Button {
+                            if !guide.preview { sheetTarget = .catalog }
+                        } label: {
+                            Label(quickApps.isEmpty ? "Connect Apps…" : "More Apps…", systemImage: "ellipsis")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .fixedSize()
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: on)
+        .sheet(item: $sheetTarget, onDismiss: refresh) { target in
+            switch target {
+            case .catalog:
+                ConnectAgentSheet()
+            case .direct(let agent):
+                ConnectAgentSheet(initial: agent)
+            }
+        }
+        .onAppear(perform: refresh)
+    }
+
+    private var connectDetail: String {
+        if let problem { return problem }
+        if !connectedNames.isEmpty {
+            return "Connected: \(connectedNames.joined(separator: ", ")). Restart local apps if Minutes doesn't appear."
+        }
+        if quickApps.isEmpty {
+            return "Claude, ChatGPT, Grok Bot, Cursor, Perplexity, n8n and more."
+        }
+        return "Connect installed apps in one click, or choose another. You can always add or remove apps in Settings."
+    }
+
+    private func isConnected(_ agent: ConnectableAgent) -> Bool {
+        guard !guide.preview else { return false }
+        switch agent {
+        case .local(let client):
+            return connectedLocal.contains(client)
+        case .web(let web):
+            return app.relay.connectors.contains { WebAgent.infer(fromConnectorName: $0.name) == web }
+        case .customRemote:
+            return false
+        }
+    }
+
+    private func connect(_ agent: ConnectableAgent) {
+        guard !guide.preview else { return }
+        if case .local(let client) = agent, client.canAutoConnect {
+            do {
+                try AgentSetup.connect(client)
+                problem = nil
+            } catch {
+                problem = error.localizedDescription
+            }
+            refresh()
+        } else {
+            sheetTarget = .direct(agent)
+        }
+    }
+
+    private func refresh() {
+        guard !guide.preview else { return }
+        connectedLocal = Set(AgentSetup.Client.allCases.filter { $0.statusFile != nil && AgentSetup.isConnected($0) })
+    }
+}
+
 private struct DonePage: View {
     @Environment(Onboarding.self) private var guide
     @Environment(AppModel.self) private var app
@@ -1321,7 +1474,8 @@ private struct DonePage: View {
                         settings.callDetection == "off" ? .off : .done)
                 summary("keyboard", "Dictation",
                         settings.dictationEnabled ? "\(settings.dictationTrigger == .hold ? "Hold" : "Press") \(settings.dictationShortcut.title)" : "Off",
-                        settings.dictationEnabled ? .done : .off, last: true)
+                        settings.dictationEnabled ? .done : .off)
+                summary("sparkle.magnifyingglass", "AI apps", agentsText, AgentSettings.accessOn ? .done : .off, last: true)
             }
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
@@ -1358,6 +1512,15 @@ private struct DonePage: View {
         default:
             return settings.llmConfigured ? (settings.providerKind.title, .done) : (settings.llmNotConfiguredReason, .problem)
         }
+    }
+
+    private var agentsText: String {
+        guard AgentSettings.accessOn else { return "Off" }
+        let local = AgentSetup.Client.allCases
+            .filter { $0 != .other && $0.statusFile != nil && AgentSetup.isConnected($0) }
+            .map(\.title)
+        let names = local + app.relay.connectors.map(\.name)
+        return names.isEmpty ? "Allowed · connect them in Settings › AI Agents" : names.joined(separator: ", ")
     }
 
     private func callText(_ mode: String) -> String {

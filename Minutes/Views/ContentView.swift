@@ -77,7 +77,8 @@ struct SidebarView: View {
                                 Button("Copy as Markdown") { app.copyMarkdown(meeting.id) }
                                 Button("Show in Finder") { app.revealInFinder(meeting.id) }
                                 Divider()
-                                Button("Delete", role: .destructive) { app.delete(meeting.id) }
+                                Button("Delete Meeting", role: .destructive) { app.delete(meeting.id) }
+                                    .disabled(app.recorder.isActive(meeting.id))
                             }
                     }
                 }

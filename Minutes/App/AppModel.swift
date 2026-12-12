@@ -17,11 +17,23 @@ final class AppModel {
     let detector = CallDetector()
     let meetingEnd = MeetingEndMonitor()
     let dictation = DictationController()
+    /// Agents on the web (Grok Bot…) reach Minutes through the relay.
+    let relay = AgentRelay()
+    /// A `var` only so a self-test can draw Settings with made-up integrations.
+    var integrations = IntegrationStore()
     var alertMessage: String?
     /// The alert's title; nil means "Something went wrong".
     var alertTitle: String?
 
     @ObservationIgnored private var keepLoadedObserver: NSObjectProtocol?
+    /// Recordings still being finished (speakers, notes, sending), for
+    /// agents: how many finishes are under way for each (a resumed recording
+    /// can stop again before the last one's notes are done).
+    private var finishing: [UUID: Int] = [:]
+    /// Meetings created but not yet recording or transcribing, so agents
+    /// don't take them for finished (empty) meetings.
+    private var starting: Set<UUID> = []
+    @ObservationIgnored private var lastAgentStatus: AgentStatus?
 
     /// Set by the main window so notifications and the menu bar can reopen it.
     @ObservationIgnored var openMainWindow: (() -> Void)?
@@ -37,7 +49,7 @@ final class AppModel {
         detector.app = self
         meetingEnd.app = self
         Notifier.shared.setUp()
-        Notifier.shared.onStartRecording = { [weak self] appID in self?.startFromDetection(appID, openWindow: true) }
+        Notifier.shared.onStartRecording = { [weak self] appID in self?.startFromDetection(appID, automatically: false) }
         Notifier.shared.onOpen = { [weak self] in self?.showWindow() }
         dictation.app = self
         if !CommandLine.arguments.contains(where: { $0.hasPrefix("--selftest") }) {
@@ -45,6 +57,8 @@ final class AppModel {
             dictation.activate()
             // Load a kept model now, and follow the setting from here on.
             MLXUsage.applyKeepLoaded()
+            syncAgentStatus()
+            relay.follow()
             keepLoadedObserver = NotificationCenter.default.addObserver(
                 forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
                     MainActor.assumeIsolated { MLXUsage.applyKeepLoaded() }
@@ -92,7 +106,7 @@ final class AppModel {
 
     /// `callApp` is the watched app whose call this is, when call detection
     /// started it.
-    func startNewMeeting(from event: CalendarService.Event? = nil, callApp: String? = nil) {
+    func startNewMeeting(from event: CalendarService.Event? = nil, callApp: String? = nil, automatically: Bool = false) {
         if recorder.isBusy {
             store.selectedID = recorder.meetingID
             return
@@ -100,23 +114,27 @@ final class AppModel {
         let event = event ?? calendar.currentEvent()
         let meeting = store.create(title: event?.title ?? "", attendees: event?.attendees ?? [], eventID: event?.id)
         meetingEnd.recordingWillStart(callApp: callApp)
-        Task { await recorder.start(meetingID: meeting.id, store: store) }
+        starting.insert(meeting.id)
+        Task {
+            await recorder.start(meetingID: meeting.id, store: store, automaticallyStarted: automatically)
+            starting.remove(meeting.id)
+        }
     }
 
     /// Starts a recording because a watched app began a call.
-    func startFromDetection(_ appID: String, openWindow: Bool) {
-        if openWindow { showWindow() }
-        guard !recorder.isBusy else {
-            store.selectedID = recorder.meetingID
-            return
-        }
-        startNewMeeting(callApp: appID.isEmpty ? nil : appID)
+    func startFromDetection(_ appID: String, automatically: Bool) {
+        if !automatically { showWindow() }
+        startNewMeeting(callApp: appID.isEmpty ? nil : appID, automatically: automatically)
     }
 
     func startRecording(_ id: UUID) {
         guard !recorder.isBusy else { return }
         meetingEnd.recordingWillStart(callApp: nil)
-        Task { await recorder.start(meetingID: id, store: store) }
+        starting.insert(id)
+        Task {
+            await recorder.start(meetingID: id, store: store)
+            starting.remove(id)
+        }
     }
 
     func stopRecording() {
@@ -126,15 +144,60 @@ final class AppModel {
 
     /// Tells speakers apart, then writes the notes, so they can use the names.
     private func recordingFinished(_ recording: FinishedRecording) {
-        Task {
-            await notes.separateSpeakers(after: recording, store: store, people: people)
-            let id = recording.meetingID
-            let settings = AppSettings.current
-            guard settings.autoEnhance, settings.llmConfigured,
-                  let meeting = store[id], !meeting.transcript.isEmpty else { return }
-            await notes.enhance(id, store: store)
-            await addNotesToCalendarAutomatically(id)
+        let id = recording.meetingID
+        let settings = AppSettings.current
+        if let meeting = store[id],
+           let reason = settings.automaticRecordingFilter.discardReason(for: meeting, automaticallyStarted: recording.automaticallyStarted) {
+            recording.removeTemporaryAudio()
+            let duration = Fmt.clock(meeting.duration)
+            do {
+                let destination = try store.delete(id)
+                meetingEnd.dismissStoppedCard(for: id)
+                let message = switch destination {
+                case .trash: "Moved an automatic recording to Trash"
+                case .recentlyDeleted: "Moved an automatic recording to Recently Deleted"
+                case nil: "The automatic recording’s folder was already gone"
+                }
+                detector.record("\(message) (\(duration), \(reason.rawValue))")
+            } catch {
+                detector.record("Couldn’t delete an automatic recording (\(duration)). \(error.localizedDescription)")
+            }
+            return
         }
+        finishing[id, default: 0] += 1
+        Task {
+            defer {
+                finishing[id, default: 1] -= 1
+                if finishing[id] == 0 { finishing.removeValue(forKey: id) }
+            }
+            await notes.separateSpeakers(after: recording, store: store, people: people)
+            if settings.autoEnhance, settings.llmConfigured,
+               let meeting = store[id], !meeting.transcript.isEmpty {
+                await notes.enhance(id, store: store)
+                await addNotesToCalendarAutomatically(id)
+            }
+            await sendAutomatically(id)
+        }
+    }
+
+    // MARK: AI agents
+
+    /// Keeps AgentStatus.json (read by `Minutes --mcp`) up to date: what's
+    /// recording and what's still being written up, so agents wait for it.
+    /// Written as soon as any of that changes (observation re-registers
+    /// itself each time).
+    private func syncAgentStatus() {
+        let status = withObservationTracking {
+            let recording = recorder.isBusy ? recorder.meetingID : nil
+            var busy = Set(finishing.keys).union(starting).union(notes.enhancing).union(notes.transcribing.keys)
+            if let recording { busy.remove(recording) }
+            return AgentStatus(recording: recording, processing: busy.sorted { $0.uuidString < $1.uuidString })
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.syncAgentStatus() }
+        }
+        guard status != lastAgentStatus else { return }
+        status.write(AgentPaths.app)
+        lastAgentStatus = status
     }
 
     // MARK: Files
@@ -257,6 +320,53 @@ final class AppModel {
         addNotesToCalendar(id, newEvent: plan.eventTitle == nil, quietly: true)
     }
 
+    // MARK: Integrations
+
+    /// Meetings being sent, by meeting and integration ("<meeting>/<integration>").
+    private(set) var sending: Set<String> = []
+
+    func isSending(_ meetingID: UUID, via integrationID: UUID) -> Bool {
+        sending.contains("\(meetingID)/\(integrationID)")
+    }
+
+    /// Sends a meeting to an integration and keeps a record of it with the
+    /// meeting. `content` and `instructions` override the integration's own,
+    /// for this send only.
+    @discardableResult
+    func send(_ meetingID: UUID, via integrationID: UUID, content: Integration.Content? = nil,
+              instructions: String? = nil, automatic: Bool = false) async -> SendRecord? {
+        guard let meeting = store[meetingID], let integration = integrations[integrationID] else { return nil }
+        // Marked private while an automatic send was waiting its turn.
+        if automatic && meeting.keepPrivate { return nil }
+        let key = "\(meetingID)/\(integrationID)"
+        guard !sending.contains(key) else { return nil }
+        sending.insert(key)
+        defer { sending.remove(key) }
+        let outcome = await IntegrationRunner.send(meeting, folder: store.folder(for: meetingID), via: integration,
+                                                   content: content, instructions: instructions,
+                                                   trigger: automatic ? .automatic : .manual)
+        let record = SendRecord(integrationID: integrationID, name: integration.displayName,
+                                automatic: automatic, ok: outcome.ok, detail: outcome.detail)
+        store.mutate(meetingID) { $0.sends.append(record) }
+        store.saveNow(meetingID)
+        return record
+    }
+
+    /// When a recording ends (after its notes): to each integration set to
+    /// "Send after each meeting", unless the meeting is kept private. Failures
+    /// show as a notification and in the meeting's Send sheet.
+    private func sendAutomatically(_ id: UUID) async {
+        for integration in integrations.automatic {
+            // Read afresh each time: earlier sends take a while, and the
+            // meeting may have been marked private or changed meanwhile.
+            guard let meeting = store[id], !meeting.keepPrivate, !meeting.transcript.isEmpty else { return }
+            guard MeetingPayload.hasContent(meeting, integration.content),
+                  let record = await send(id, via: integration.id, automatic: true), !record.ok else { continue }
+            Notifier.shared.post(title: "Couldn't send “\(meeting.displayTitle)” to \(integration.displayName)",
+                                 body: record.detail)
+        }
+    }
+
     private func showAlert(_ title: String, _ message: String) {
         alertTitle = title
         alertMessage = message
@@ -273,7 +383,9 @@ final class AppModel {
         panel.message = "Choose a recording to transcribe"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let meeting = store.create(title: url.deletingPathExtension().lastPathComponent)
+        starting.insert(meeting.id)
         Task {
+            defer { starting.remove(meeting.id) }
             await notes.transcribeFile(url, into: meeting.id, store: store, people: people)
             let settings = AppSettings.current
             if settings.autoEnhance, settings.llmConfigured, !(store[meeting.id]?.transcript.isEmpty ?? true) {
@@ -289,7 +401,12 @@ final class AppModel {
             NSSound.beep()
             return
         }
-        store.delete(id)
+        do {
+            try store.delete(id)
+            meetingEnd.dismissStoppedCard(for: id)
+        } catch {
+            showAlert("Couldn't Delete Meeting", error.localizedDescription)
+        }
     }
 
     func copyMarkdown(_ id: UUID) {
@@ -312,6 +429,7 @@ final class AppModel {
     }
 
     func revealInFinder(_ id: UUID) {
+        guard store[id] != nil else { return }
         NSWorkspace.shared.activateFileViewerSelecting([store.folder(for: id)])
     }
 }

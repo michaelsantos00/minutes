@@ -70,6 +70,8 @@ struct AppSettings {
         /// Keep the downloaded (MLX) model in memory all the time.
         static let keepModelLoaded = "keepModelLoaded"
         static let callDetection = "callDetection"
+        static let automaticRecordingMinimumSeconds = "automaticRecordingMinimumSeconds"
+        static let discardAutomaticRecordingsWithoutSpeech = "discardAutomaticRecordingsWithoutSpeech"
         /// What to do when a recorded meeting seems over: a `MeetingEndAction`.
         static let meetingEnd = "meetingEndAction"
         /// Minutes without a word before a meeting counts as over; 0 = never.
@@ -125,6 +127,8 @@ struct AppSettings {
             Key.localContext: defaultLocalContext,
             Key.keepModelLoaded: false,
             Key.callDetection: "notify",
+            Key.automaticRecordingMinimumSeconds: 0,
+            Key.discardAutomaticRecordingsWithoutSpeech: false,
             Key.meetingEnd: MeetingEndAction.ask.rawValue,
             Key.quietMinutes: 5,
             Key.onlyMeetingEvents: false,
@@ -159,6 +163,10 @@ struct AppSettings {
     var notesCalendar: String { d.string(forKey: Key.notesCalendar) ?? "" }
     /// "notify", "auto" or "off"
     var callDetection: String { d.string(forKey: Key.callDetection) ?? "notify" }
+    var automaticRecordingFilter: AutomaticRecordingFilter {
+        AutomaticRecordingFilter(minimumSeconds: d.integer(forKey: Key.automaticRecordingMinimumSeconds),
+                                 discardWithoutSpeech: d.bool(forKey: Key.discardAutomaticRecordingsWithoutSpeech))
+    }
     var meetingEnd: MeetingEndAction { MeetingEndAction(rawValue: d.string(forKey: Key.meetingEnd) ?? "") ?? .ask }
     var quietMinutes: Int { max(0, d.integer(forKey: Key.quietMinutes)) }
     var provider: String { d.string(forKey: Key.provider) ?? Self.defaultProvider }
@@ -308,5 +316,53 @@ enum MarkdownExport {
             out += "\n"
         }
         return out
+    }
+}
+
+// MARK: - Private files
+
+/// Writes a file that may hold secrets (agent configs with API keys, the
+/// agents ledger) without a moment where it's readable by others: a new file
+/// created with `mode` beside the target, then renamed over it. A symlinked
+/// target is written through to the file it points at.
+enum PrivateFile {
+    struct Failure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    static func write(_ data: Data, to url: URL, mode: mode_t = 0o600) throws {
+        let target = url.resolvingSymlinksInPath()
+        let folder = target.deletingLastPathComponent()
+        let temp = folder.appendingPathComponent(".\(target.lastPathComponent).\(UUID().uuidString.prefix(8)).tmp")
+        let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY, mode)
+        guard fd >= 0 else { throw Failure(message: "Couldn't write \(target.lastPathComponent): \(String(cString: strerror(errno)))") }
+        // The first thing that failed, kept before later calls change errno.
+        var failure: Int32 = 0
+        data.withUnsafeBytes { buffer in
+            var offset = 0
+            while offset < buffer.count {
+                let n = Darwin.write(fd, buffer.baseAddress! + offset, buffer.count - offset)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { failure = n < 0 ? errno : EIO; break }
+                offset += n
+            }
+        }
+        // The umask may have narrowed it; make it exactly `mode`.
+        if failure == 0, fchmod(fd, mode) != 0 { failure = errno }
+        if failure == 0, fsync(fd) != 0 { failure = errno }
+        close(fd)
+        if failure == 0, rename(temp.path, target.path) != 0 { failure = errno }
+        guard failure == 0 else {
+            unlink(temp.path)
+            throw Failure(message: "Couldn't write \(target.lastPathComponent): \(String(cString: strerror(failure)))")
+        }
+    }
+
+    /// The file's permission bits, if it exists.
+    static func mode(of url: URL) -> mode_t? {
+        var info = stat()
+        guard stat(url.resolvingSymlinksInPath().path, &info) == 0 else { return nil }
+        return info.st_mode & 0o777
     }
 }
