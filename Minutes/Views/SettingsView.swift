@@ -149,6 +149,8 @@ struct GeneralSettingsView: View {
     @State private var openAtLogin = LoginItem.isEnabled || LoginItem.needsApproval
     @State private var loginNeedsApproval = LoginItem.needsApproval
     @State private var loginMessage: String?
+    @AppStorage(AppSettings.Key.dockIcon) private var dockIcon = DockIconMode.whileOpen.rawValue
+    @AppStorage(AppSettings.Key.openWindowAtLaunch) private var openWindowAtLaunch = true
 
     var body: some View {
         Form {
@@ -208,6 +210,27 @@ struct GeneralSettingsView: View {
             }
         } footer: {
             Text("Minutes starts when you log in, so call detection and dictation are ready. You can also change this in System Settings › General › Login Items.")
+        }
+        Section {
+            Picker("Show in the Dock", selection: $dockIcon) {
+                ForEach(DockIconMode.allCases) { mode in
+                    Text(mode.title).tag(mode.rawValue)
+                }
+            }
+            Toggle("Open the Minutes window when it starts", isOn: $openWindowAtLaunch)
+        } header: {
+            Text("Menu Bar")
+        } footer: {
+            Text(dockFooter)
+        }
+    }
+
+    private var dockFooter: String {
+        let start = "Minutes keeps running in the menu bar when you close its window, so call detection and dictation keep working."
+        return switch DockIconMode(rawValue: dockIcon) ?? .whileOpen {
+        case .whileOpen: start + " Its Dock icon shows only while a Minutes window is open."
+        case .always: start + " Its Dock icon stays."
+        case .never: start + " It never shows in the Dock or in ⌘-Tab; open it from the menu bar."
         }
     }
 

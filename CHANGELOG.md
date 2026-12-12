@@ -1,3 +1,22 @@
+# Minutes 0.2.2
+
+Minutes 0.2.2 can live in the menu bar without taking a spot in the Dock.
+
+## Menu bar
+
+- Closing the Minutes window leaves Minutes running in the menu bar, and its Dock icon goes away until you open a window again. Recording, call detection and dictation keep working.
+- Choose when Minutes shows in the Dock under **Settings → General → Show in the Dock**: **While a window is open** (the default), **Always** or **Never**. With **Never**, Minutes stays out of the Dock and ⌘-Tab, and you open it from its menu bar icon.
+- Turn off **Open the Minutes window when it starts** to start in the menu bar only, for example at login.
+- Opening Minutes from Spotlight, Finder or Launchpad while it's in the menu bar brings back its window.
+
+## Update
+
+1. Quit Minutes.
+2. Open the disk image and drag Minutes into Applications, replacing the old copy.
+3. Open Minutes from Applications. Coming from 0.2.0 or earlier, it may find an older copy in another folder; choose **Move to Trash** (see 0.2.1).
+
+[Full changelog](https://github.com/michaelsantos00/minutes/compare/v0.2.1...v0.2.2)
+
 # Minutes 0.2.1
 
 Minutes 0.2.1 makes sure the copy of Minutes you open is the one you installed. When an update left an older copy in another folder, Spotlight or the Dock could keep opening it, and deleting a meeting still failed with “Couldn't Move Meeting to Trash”, an error 0.2.0 had already fixed.

@@ -67,6 +67,7 @@ final class AppModel {
     }
 
     func showWindow() {
+        DockIcon.shared.windowWillOpen()
         openMainWindow?()
         NSApp.activate()
     }

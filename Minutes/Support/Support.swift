@@ -88,6 +88,10 @@ struct AppSettings {
         static let welcomeDone = "welcomeGuideDone"
         /// Other installed copies the user chose to keep (`AppCopies.Copy.keepKey`).
         static let keptAppCopies = "keptAppCopies"
+        /// When Minutes shows in the Dock: a `DockIconMode`.
+        static let dockIcon = "dockIcon"
+        /// Open the main window when Minutes starts (else only the menu bar item).
+        static let openWindowAtLaunch = "openWindowAtLaunch"
     }
 
     static let defaultAnthropicModel = "claude-sonnet-5-5"
@@ -129,6 +133,8 @@ struct AppSettings {
             Key.localContext: defaultLocalContext,
             Key.keepModelLoaded: false,
             Key.callDetection: "notify",
+            Key.dockIcon: DockIconMode.whileOpen.rawValue,
+            Key.openWindowAtLaunch: true,
             Key.automaticRecordingMinimumSeconds: 0,
             Key.discardAutomaticRecordingsWithoutSpeech: false,
             Key.meetingEnd: MeetingEndAction.ask.rawValue,
