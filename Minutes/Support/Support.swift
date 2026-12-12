@@ -86,6 +86,8 @@ struct AppSettings {
         static let notesCalendar = "notesCalendarID"
         /// The welcome guide was finished or closed (or Minutes was in use before it existed).
         static let welcomeDone = "welcomeGuideDone"
+        /// Other installed copies the user chose to keep (`AppCopies.Copy.keepKey`).
+        static let keptAppCopies = "keptAppCopies"
     }
 
     static let defaultAnthropicModel = "claude-sonnet-5-5"

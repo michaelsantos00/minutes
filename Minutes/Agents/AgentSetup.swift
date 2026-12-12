@@ -231,14 +231,60 @@ enum AgentSetup {
 
     /// Whether the client's config file has Minutes' server pointing at this copy.
     static func isConnected(_ client: Client, file: URL? = nil) -> Bool {
-        guard let url = file ?? client.statusFile else { return false }
+        configuredCommand(client, file: file) == executable
+    }
+
+    /// The program the client's config starts as Minutes' server; nil when
+    /// there's none (or it's switched off).
+    static func configuredCommand(_ client: Client, file: URL? = nil) -> String? {
+        guard let url = file ?? client.statusFile else { return nil }
         if client.usesTOML {
-            return isConnectedTOML(at: url)
+            return tomlCommand(at: url)
         }
         guard let config = try? readJSONConfig(url),
               let servers = config["mcpServers"] as? [String: Any],
-              let minutes = servers[serverName] as? [String: Any] else { return false }
-        return minutes["command"] as? String == executable
+              let minutes = servers[serverName] as? [String: Any] else { return nil }
+        return minutes["command"] as? String
+    }
+
+    /// Another copy of Minutes was removed: each app whose config started
+    /// that copy (`old`, its executable) now starts this one, keeping the rest
+    /// of its entry. Returns the apps changed, and those still starting the
+    /// old copy that Minutes doesn't edit (Claude Code) or couldn't.
+    /// - Parameter files: other config files, for self-tests.
+    static func repoint(from old: String, files: [Client: URL]? = nil) -> (updated: [Client], manual: [Client]) {
+        var updated: [Client] = []
+        var manual: [Client] = []
+        for client in Client.allCases {
+            let file: URL? = if let files { files[client] } else { client.statusFile }
+            guard let file, configuredCommand(client, file: file) == old else { continue }
+            guard client.canAutoConnect else {
+                manual.append(client)
+                continue
+            }
+            do {
+                if client.usesTOML {
+                    try connectTOML(at: file, createFolder: false)
+                } else {
+                    try repointJSON(at: file)
+                }
+                updated.append(client)
+            } catch {
+                manual.append(client)
+            }
+        }
+        return (updated, manual)
+    }
+
+    private static func repointJSON(at url: URL) throws {
+        guard var config = try readJSONConfig(url),
+              var servers = config["mcpServers"] as? [String: Any],
+              var minutes = servers[serverName] as? [String: Any] else { return }
+        minutes["command"] = executable
+        servers[serverName] = minutes
+        config["mcpServers"] = servers
+        let data = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        try writeConfigData(data, to: url, createFolder: false)
     }
 
     /// Adds (or points at this copy) Minutes' server in the client's config.
@@ -359,9 +405,9 @@ enum AgentSetup {
         return .other
     }
 
-    private static func isConnectedTOML(at url: URL) -> Bool {
+    private static func tomlCommand(at url: URL) -> String? {
         guard let data = try? Data(contentsOf: url),
-              let text = String(data: data, encoding: .utf8) else { return false }
+              let text = String(data: data, encoding: .utf8) else { return nil }
         var section: TOMLSection = .root
         var inTripleDouble = false
         var inTripleSingle = false
@@ -390,7 +436,7 @@ enum AgentSetup {
             }
             updateTripleQuotes(rawLine, double: &inTripleDouble, single: &inTripleSingle)
         }
-        return enabled && foundCommand == executable
+        return enabled ? foundCommand : nil
     }
 
     private static func connectTOML(at url: URL, createFolder: Bool) throws {
