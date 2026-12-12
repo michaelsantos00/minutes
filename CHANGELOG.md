@@ -1,3 +1,25 @@
+# Minutes 0.2.1
+
+Minutes 0.2.1 makes sure the copy of Minutes you open is the one you installed. When an update left an older copy in another folder, Spotlight or the Dock could keep opening it, and deleting a meeting still failed with “Couldn't Move Meeting to Trash”, an error 0.2.0 had already fixed.
+
+## One copy of Minutes
+
+- When Minutes opens and finds another copy in /Applications or ~/Applications, it asks once. An older copy offers to open the newer one. The newer copy offers to move the other one to the Trash, quitting it first if it's open. A recording in it stops and is saved.
+- After the other copy goes to the Trash, apps that started it for meeting access (Claude, ChatGPT and Codex, Cursor, Muse Code, VS Code, Windsurf and Gemini CLI) start the copy you kept, with the rest of their settings unchanged. Claude Code is named so you can connect it again in **Settings → AI Agents**. Open at Login stays on.
+- Choose **Keep Both** to stop asking about that copy.
+
+## Deleting meetings
+
+- Deleting works as described for 0.2.0: meetings in a folder under ~/Library/CloudStorage, such as Synology Drive, move to **Recently Deleted** inside the meetings folder, and other folders use the Trash.
+
+## Update
+
+1. Quit Minutes.
+2. Open the disk image and drag Minutes into Applications, replacing the old copy.
+3. Open Minutes from Applications. If it finds an older copy, choose **Move to Trash**.
+
+[Full changelog](https://github.com/michaelsantos00/minutes/compare/v0.2.0...v0.2.1)
+
 # Minutes 0.2.0
 
 Minutes 0.2.0 adds read-only access for AI agents, integrations that send meetings to your other tools, and automatic cleanup for short or empty recordings. Settings now uses a sidebar, and deleting a meeting from a synced folder keeps the files available for recovery.

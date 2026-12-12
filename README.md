@@ -100,7 +100,7 @@ brew install xcodegen
 git clone https://github.com/michaelsantos00/minutes.git
 cd minutes
 ./scripts/build.sh       # Debug build
-./scripts/install.sh     # Release build into ~/Applications, then launch
+./scripts/install.sh     # Release build into /Applications, then launch
 ```
 
 The first build fetches the Swift packages and compiles MLX, which takes a few minutes. `project.yml` is the source of truth for the Xcode project; the scripts regenerate `Minutes.xcodeproj`, so never edit it by hand. Build products go to `~/Library/Developer/Xcode/DerivedData/Minutes-local`, outside the source folder.

@@ -79,6 +79,15 @@ struct AppCommands: Commands {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !CommandLine.arguments.contains(where: { $0.hasPrefix("--selftest") }) else { return }
+        // Once the window is up, so the question isn't hidden behind it.
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1))
+            AppCopies.checkAtLaunch()
+        }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let app = AppModel.shared else { return .terminateNow }
         guard app.recorder.isRecording else {

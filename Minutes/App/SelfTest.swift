@@ -13,6 +13,7 @@ import Network
 ///   Minutes --selftest-people first.wav second.wav [other.wav…] [--engine parakeet-ultra]
 ///   Minutes --selftest-files meeting.json [--out dir]  (every notes/transcript format, rename cleanup, moving folders)
 ///   Minutes --selftest-delete-meeting            (Trash and reopen disposable meeting folders)
+///   Minutes --selftest-app-copies               (other installed copies of Minutes; agents pointed at this one)
 ///   Minutes --selftest-popular                  (top 10 on Hugging Face)
 ///   Minutes --selftest-echo [them.wav me.wav] [--engine parakeet-ultra]  (echo removal; with two
 ///                                               recordings, a call on speakers where your mic hears them)
@@ -49,6 +50,8 @@ enum SelfTest {
             run { try await filesTest(path) }
         } else if args.contains("--selftest-delete-meeting") {
             run { try await deleteMeetingTest() }
+        } else if args.contains("--selftest-app-copies") {
+            run { try await MainActor.run { try appCopiesTest() } }
         } else if args.contains("--selftest-dictation-text") {
             run { try await dictationTextTest() }
         } else if let i = args.firstIndex(of: "--selftest-dictation"), i + 1 < args.count {
@@ -1882,6 +1885,102 @@ enum SelfTest {
             throw LLMError.notConfigured("The meeting couldn't be restored from Recently Deleted")
         }
         out("Unavailable Trash fell back to Recently Deleted and the meeting was recoverable")
+    }
+
+    /// Other installed copies (fixture bundles): which count, which is newer,
+    /// and agent configs that started an old copy pointed at this one.
+    @MainActor
+    static func appCopiesTest() throws {
+        let files = FileManager.default
+        let fixture = files.temporaryDirectory.appendingPathComponent("minutes-copies-\(UUID().uuidString)", isDirectory: true)
+        defer { try? files.removeItem(at: fixture) }
+        let system = fixture.appendingPathComponent("Applications", isDirectory: true)
+        let user = fixture.appendingPathComponent("home/Applications", isDirectory: true)
+        let folders = [system, user]
+        let id = AppFolder.realIdentifier
+
+        func bundle(_ folder: URL, _ name: String = "Minutes.app", id: String = id, version: String, build: String) throws -> URL {
+            let app = folder.appendingPathComponent(name, isDirectory: true)
+            try files.createDirectory(at: app.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+            let plist: [String: Any] = ["CFBundleIdentifier": id, "CFBundleExecutable": "Minutes",
+                                        "CFBundleShortVersionString": version, "CFBundleVersion": build]
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                .write(to: app.appendingPathComponent("Contents/Info.plist"))
+            return app
+        }
+        func copy(_ url: URL) throws -> AppCopies.Copy {
+            guard let copy = AppCopies.Copy(at: url, bundleID: id) else {
+                throw LLMError.notConfigured("Couldn't read the fixture bundle \(url.lastPathComponent)")
+            }
+            return copy
+        }
+
+        // Which copies count.
+        let current = try copy(bundle(system, version: "0.2.1", build: "3"))
+        let old = try bundle(user, version: "0.1.0", build: "1")
+        let derived = try bundle(fixture.appendingPathComponent("DerivedData/Build/Products/Release"), version: "0.3.0", build: "9")
+        let trashed = try bundle(user.appendingPathComponent(".Trash"), version: "0.4.0", build: "10")
+        let testCopy = try bundle(user, "Minutes Test.app", id: "com.devenio.Minutes.test", version: "0.5.0", build: "11")
+        let link = user.appendingPathComponent("Minutes Link.app")
+        try files.createSymbolicLink(at: link, withDestinationURL: current.url)
+        let others = AppCopies.others(than: current, folders: folders, known: [derived, trashed, testCopy, link, old])
+        out("other copies: \(others.map { "\($0.place)/\($0.url.lastPathComponent) \($0.version)" })")
+        guard others.map(\.url.path) == [old.standardizedFileURL.path], others.first?.build == 1,
+              AppCopies.isInstalled(current.url, folders: folders), !AppCopies.isInstalled(derived, folders: folders),
+              !AppCopies.isInstalled(trashed, folders: folders) else {
+            throw LLMError.notConfigured("Only the old copy in ~/Applications should count (not DerivedData, the Trash, the test copy or a link to this one)")
+        }
+
+        // Which is newer.
+        let versions = fixture.appendingPathComponent("versions", isDirectory: true)
+        let a = try copy(bundle(versions, "A.app", version: "0.2.9", build: "3"))
+        let b = try copy(bundle(versions, "B.app", version: "0.2.10", build: "3"))
+        let c = try copy(bundle(versions, "C.app", version: "0.1.0", build: "4"))
+        guard b.isNewer(than: a), !a.isNewer(than: b), c.isNewer(than: b), !a.isNewer(than: a), current.isNewer(than: others[0]) else {
+            throw LLMError.notConfigured("Copies are ordered by build, then version")
+        }
+        out("newer: build first, then version (0.2.10 after 0.2.9)")
+
+        // Agent apps that started the old copy now start this one.
+        let oldExecutable = try copy(old).executable.path
+        func json(_ object: [String: Any], _ name: String) throws -> URL {
+            let url = fixture.appendingPathComponent(name)
+            try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]).write(to: url)
+            return url
+        }
+        let claude = try json(["theme": "dark", "mcpServers": [
+            "minutes": ["command": oldExecutable, "args": ["--mcp"], "env": ["A": "1"]],
+            "other": ["command": "/bin/echo"]]], "claude.json")
+        let cursor = try json(["mcpServers": ["minutes": ["command": "/elsewhere/Minutes", "args": ["--mcp"]]]], "cursor.json")
+        let cursorBefore = try Data(contentsOf: cursor)
+        let claudeCode = try json(["mcpServers": ["minutes": ["command": oldExecutable, "args": ["--mcp"]]]], "claude-code.json")
+        let codex = fixture.appendingPathComponent("config.toml")
+        try "model = \"x\"\n\n[mcp_servers.minutes]\ncommand = \"\(oldExecutable)\"\nargs = [\"--mcp\"]\n\n[other]\nkey = 1\n"
+            .write(to: codex, atomically: true, encoding: .utf8)
+        let codexOff = fixture.appendingPathComponent("config-off.toml")
+        let offText = "[mcp_servers.minutes]\ncommand = \"\(oldExecutable)\"\nenabled = false\n"
+        try offText.write(to: codexOff, atomically: true, encoding: .utf8)
+
+        let result = AgentSetup.repoint(from: oldExecutable, files: [
+            .claudeDesktop: claude, .cursor: cursor, .claudeCode: claudeCode, .chatGPT: codex])
+        out("updated: \(result.updated.map(\.title)) · still the old copy: \(result.manual.map(\.title))")
+        let claudeConfig = try JSONSerialization.jsonObject(with: Data(contentsOf: claude)) as? [String: Any]
+        let servers = claudeConfig?["mcpServers"] as? [String: Any]
+        let minutes = servers?["minutes"] as? [String: Any]
+        let codexText = try String(contentsOf: codex, encoding: .utf8)
+        guard Set(result.updated) == [.claudeDesktop, .chatGPT], result.manual == [.claudeCode],
+              AgentSetup.isConnected(.claudeDesktop, file: claude), (minutes?["env"] as? [String: String]) == ["A": "1"],
+              servers?["other"] != nil, claudeConfig?["theme"] as? String == "dark",
+              try Data(contentsOf: cursor) == cursorBefore,
+              AgentSetup.configuredCommand(.claudeCode, file: claudeCode) == oldExecutable,
+              AgentSetup.isConnected(.chatGPT, file: codex), codexText.contains("model = \"x\""), codexText.contains("[other]") else {
+            throw LLMError.notConfigured("Agent configs weren't pointed at this copy correctly")
+        }
+        guard AgentSetup.repoint(from: oldExecutable, files: [.chatGPT: codexOff]).updated.isEmpty,
+              try String(contentsOf: codexOff, encoding: .utf8) == offText else {
+            throw LLMError.notConfigured("A switched-off server was turned back on")
+        }
+        out("Claude and Codex now start this copy (the rest of their configs kept); Cursor, elsewhere, and a switched-off entry untouched")
     }
 
     static func dictationTextTest() async throws {
